@@ -456,20 +456,42 @@ fn fg_prefill(
             ));
         }
         let mut out_first: Option<PrefillFirst> = None;
-        let last_idx = all.len() - 1;
-        for (i, &t) in all.iter().enumerate() {
-            let is_last = i == last_idx;
-            if is_last && logits_end {
+        let use_chunk = all.len() >= 16
+            && sb.pool.cfg.chunk_cap >= 64
+            && std::env::var("INK_KV256K_NO_CHUNK_PF").is_err();
+        if use_chunk {
+            let bulk_len = if logits_end { all.len() - 1 } else { all.len() };
+            if bulk_len > 0 {
+                sb.pool
+                    .prefill_append_chunked(&mut sb.sess, &all[..bulk_len], sb.pool.cfg.chunk_cap)?;
+            }
+            if logits_end {
+                let last_t = all[all.len() - 1];
                 if temp <= 0.0 {
-                    let pred = sb.pool.step_one(&mut sb.sess, t, true)?;
+                    let pred = sb.pool.step_one(&mut sb.sess, last_t, true)?;
                     out_first = Some(PrefillFirst::Greedy(pred));
                 } else {
-                    sb.sess.next_tok = t;
+                    sb.sess.next_tok = last_t;
                     let logits = sb.pool.step_single_logits(&mut sb.sess)?;
                     out_first = Some(PrefillFirst::Logits(logits));
                 }
-            } else {
-                sb.pool.step_one(&mut sb.sess, t, false)?;
+            }
+        } else {
+            let last_idx = all.len() - 1;
+            for (i, &t) in all.iter().enumerate() {
+                let is_last = i == last_idx;
+                if is_last && logits_end {
+                    if temp <= 0.0 {
+                        let pred = sb.pool.step_one(&mut sb.sess, t, true)?;
+                        out_first = Some(PrefillFirst::Greedy(pred));
+                    } else {
+                        sb.sess.next_tok = t;
+                        let logits = sb.pool.step_single_logits(&mut sb.sess)?;
+                        out_first = Some(PrefillFirst::Logits(logits));
+                    }
+                } else {
+                    sb.pool.step_one(&mut sb.sess, t, false)?;
+                }
             }
         }
         fg.pos = sb.sess.pos;
@@ -975,7 +997,7 @@ fn init_sparse_backend<'a>(
     let hot_pages = n_pages.min(4096);
     let comp_pb = Kv256kPool::full_comp_page_bytes(pt, sparse_bits);
     let sum_pb = Kv256kPool::summary_page_bytes_for(true);
-    let est_bytes = hot_pages * comp_pb + n_pages * sum_pb + (384usize << 20);
+    let est_bytes = hot_pages * comp_pb + n_pages * sum_pb + (512usize << 20);
     let max_mem_bytes = est_bytes.clamp(1usize << 30, 6usize << 30);
     let pool_cfg = Kv256kConfig {
         max_active_batch: 1,
@@ -992,7 +1014,7 @@ fn init_sparse_backend<'a>(
         max_mem_bytes,
         sum_pool_pages: n_pages,
         hot_full_pages: hot_pages,
-        chunk_cap: 0,
+        chunk_cap: 256,
     };
     let pool = Kv256kPool::try_new(eng, pool_cfg)?;
     let bits_tag = if sparse_bits == 4 { "KV4" } else { "K3V2" };
