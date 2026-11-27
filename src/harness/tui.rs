@@ -289,13 +289,73 @@ struct RunningCommand {
     started: Instant,
 }
 
+struct TranscriptRecorder {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TranscriptRecorder {
+    fn open(
+        shadow_dir: &std::path::Path,
+        workdir_name: &str,
+        model_short: &str,
+        kv_mode_label: &str,
+        effort: f32,
+        max_ctx: usize,
+    ) -> Option<Self> {
+        let dir = shadow_dir.join("transcripts");
+        std::fs::create_dir_all(&dir).ok()?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("session_{ts}.md"));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        let _ = writeln!(
+            file,
+            "# inkling-ikv Session Transcript\n\n\
+             - **Workspace**: `{workdir_name}`\n\
+             - **Model**: `{model_short}`\n\
+             - **KV Backend**: `{kv_mode_label}` (ctx `{max_ctx}`)\n\
+             - **Effort**: `{effort}`\n\
+             - **Started (Unix)**: `{ts}`\n\n---\n"
+        );
+        let _ = file.flush();
+        Some(Self { path, file })
+    }
+
+    fn record(&mut self, style: &LineStyle, text: &str) {
+        let line = match style {
+            LineStyle::User => format!("\n## User\n\n> {text}\n"),
+            LineStyle::Thinking => format!("\n*{text}*\n"),
+            LineStyle::Assistant => format!("\n{text}\n"),
+            LineStyle::ToolHeader => format!("- `{text}`"),
+            LineStyle::ToolBody => format!("  - `{text}`"),
+            LineStyle::BadgeAllow | LineStyle::BadgeSession | LineStyle::BadgeDeny => {
+                format!("- **{text}**")
+            }
+            LineStyle::IkvHit => format!("- **{text}**"),
+            LineStyle::Error => format!("- **ERROR**: `{text}`"),
+            LineStyle::System => format!("<!-- {text} -->"),
+        };
+        let _ = writeln!(self.file, "{line}");
+        let _ = self.file.flush();
+    }
+}
+
 struct AgentApp {
     workdir_name: String,
     model_short: String,
+    kv_mode_label: String,
     effort: f32,
     policy: PermissionPolicy,
     shadow: Arc<Mutex<ShadowStore>>,
     worker: WorkerHandle,
+    recorder: Option<TranscriptRecorder>,
 
     transcript: Vec<TranscriptLine>,
     scroll_offset: usize, // lines scrolled UP from bottom (0 = pinned to bottom)
@@ -329,6 +389,7 @@ impl AgentApp {
     fn new(
         workdir_name: String,
         model_short: String,
+        kv_mode_label: String,
         effort: f32,
         max_ctx: usize,
         policy: PermissionPolicy,
@@ -336,13 +397,27 @@ impl AgentApp {
         worker: WorkerHandle,
         plain_mode: bool,
     ) -> Self {
+        let recorder = TranscriptRecorder::open(
+            policy.shadow_dir(),
+            &workdir_name,
+            &model_short,
+            &kv_mode_label,
+            effort,
+            max_ctx,
+        );
+        let transcript_hint = recorder
+            .as_ref()
+            .map(|r| format!(" · log: {}", r.path.display()))
+            .unwrap_or_default();
         let mut app = Self {
             workdir_name,
             model_short,
+            kv_mode_label: kv_mode_label.clone(),
             effort,
             policy,
             shadow,
             worker,
+            recorder,
             transcript: Vec::new(),
             scroll_offset: 0,
             mounted_files: Vec::new(),
@@ -371,13 +446,16 @@ impl AgentApp {
         };
         app.push_line(
             LineStyle::System,
-            format!("Ready · policy: {mode_desc} · type /help for commands"),
+            format!("Ready [{kv_mode_label}] · policy: {mode_desc}{transcript_hint} · type /help"),
         );
         app
     }
 
     fn push_line(&mut self, style: LineStyle, text: impl Into<String>) {
         let s = text.into();
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.record(&style, &s);
+        }
         if self.plain_mode {
             match style {
                 LineStyle::User => println!("\n> {s}"),
@@ -1081,12 +1159,23 @@ impl AgentApp {
                     "  /pack-now      prioritize & pack all pending/stale workspace files into .shadow-ikv/",
                     "  /strict        toggle --strict-edits-only permission mode",
                     "  /effort <f>    set thinking effort level (0.0 .. 1.0)",
+                    "  /transcript    show path to auto-saved session transcript markdown",
                     "  /clear         reset conversation context & transcript",
                     "  /quit          exit harness cleanly",
                     "Keys: PgUp/PgDn or Alt+Up/Down scroll · Up/Down history · Ctrl+C stop/quit",
                     &format!("Policy: {policy_str}"),
                 ] {
                     self.push_line(LineStyle::System, l);
+                }
+            }
+            "/transcript" => {
+                if let Some(rec) = &self.recorder {
+                    self.push_line(
+                        LineStyle::System,
+                        format!("live transcript: {}", rec.path.display()),
+                    );
+                } else {
+                    self.push_line(LineStyle::Error, "transcript recorder unavailable");
                 }
             }
             "/tokens" => {
@@ -1498,10 +1587,10 @@ fn render_frame(app: &mut AgentApp) {
         "[AUTO-EDIT]"
     };
     let header1_plain = format!(
-        " inkling-ikv harness │ {} │ {} ctx {} │ {} │ {}",
+        " inkling-ikv │ {} │ {} │ {} │ {} │ {}",
         app.workdir_name,
         app.model_short,
-        fmt_tok_compact(app.telemetry.max_ctx),
+        app.kv_mode_label,
         shadow_lbl,
         mode_badge
     );
@@ -1849,6 +1938,7 @@ fn draw_permission_modal(frame: &mut String, modal: &PendingPermission, w: usize
 pub fn run_tui_loop(
     workdir_name: String,
     model_short: String,
+    kv_mode_label: String,
     effort: f32,
     max_ctx: usize,
     policy: PermissionPolicy,
@@ -1859,6 +1949,7 @@ pub fn run_tui_loop(
     let mut app = AgentApp::new(
         workdir_name,
         model_short,
+        kv_mode_label,
         effort,
         max_ctx,
         policy,
@@ -1969,6 +2060,7 @@ pub fn run_tui_loop(
 pub fn run_plain_loop(
     workdir_name: String,
     model_short: String,
+    kv_mode_label: String,
     effort: f32,
     max_ctx: usize,
     policy: PermissionPolicy,
@@ -1978,6 +2070,7 @@ pub fn run_plain_loop(
     let mut app = AgentApp::new(
         workdir_name,
         model_short,
+        kv_mode_label,
         effort,
         max_ctx,
         policy,

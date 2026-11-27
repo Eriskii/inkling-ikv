@@ -37,6 +37,8 @@ pub struct HarnessOpts {
     pub strict_edits_only: bool,
     pub no_shadow: bool,
     pub plain: bool,
+    pub sparse: bool,
+    pub top_k_pages: usize,
 }
 
 pub fn run_harness(opts: HarnessOpts) {
@@ -96,9 +98,14 @@ pub fn run_harness(opts: HarnessOpts) {
         initial_stats.fresh,
         policy.shadow_dir().display()
     );
+    let mode_desc = if opts.sparse {
+        format!("Kv256k-Sparse (ctx={}, top-k={})", opts.ctx, opts.top_k_pages)
+    } else {
+        format!("Dense FP16 (ctx={})", opts.ctx)
+    };
     eprintln!(
-        "[harness] loading single-engine Inkling 2 Mini (ctx={}, kv-bits={}, effort={})...",
-        opts.ctx, opts.kv_bits, opts.effort
+        "[harness] loading single-engine Inkling 2 Mini [{mode_desc}, kv-bits={}, effort={}]...",
+        opts.kv_bits, opts.effort
     );
 
     let shadow_arc = Arc::new(Mutex::new(store));
@@ -110,17 +117,25 @@ pub fn run_harness(opts: HarnessOpts) {
         max_new: opts.max_new,
         temp: opts.temp,
         no_shadow: opts.no_shadow,
+        sparse: opts.sparse,
+        top_k_pages: opts.top_k_pages,
         system_prompt: build_system_prompt(&workdir_name),
     };
     let worker = WorkerHandle::spawn(worker_cfg, Arc::clone(&shadow_arc));
 
     // Wait for Engine::load on Thread 2 BEFORE entering alternate screen so load diagnostics
     // print cleanly and startup errors exit without terminal flicker.
-    let max_ctx = loop {
+    let (max_ctx, kv_mode_label) = loop {
         match worker.evt_rx.recv() {
-            Ok(WorkerEvent::Ready { vocab, max_ctx }) => {
-                eprintln!("[harness] engine ready (vocab={vocab}, max_ctx={max_ctx})");
-                break max_ctx;
+            Ok(WorkerEvent::Ready {
+                vocab,
+                max_ctx,
+                kv_mode_label,
+            }) => {
+                eprintln!(
+                    "[harness] engine ready (vocab={vocab}, max_ctx={max_ctx}, backend={kv_mode_label})"
+                );
+                break (max_ctx, kv_mode_label);
             }
             Ok(WorkerEvent::InitError(e)) => {
                 eprintln!("[harness] startup error: {e}");
@@ -140,6 +155,7 @@ pub fn run_harness(opts: HarnessOpts) {
         run_plain_loop(
             workdir_name,
             model_short,
+            kv_mode_label,
             opts.effort,
             max_ctx,
             policy,
@@ -150,6 +166,7 @@ pub fn run_harness(opts: HarnessOpts) {
         run_tui_loop(
             workdir_name,
             model_short,
+            kv_mode_label,
             opts.effort,
             max_ctx,
             policy,

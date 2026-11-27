@@ -21,6 +21,7 @@
 //!   (`recompute_seam`, default 0 tokens/file) or strips a canonical sink-absorber prefix at pack time.
 
 use inkling::engine::{Engine, EXT, HD, NCH, NKV, N_SLOT};
+use inkling::kv256k::{Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
@@ -2433,6 +2434,71 @@ pub(crate) fn stitch_mounted_ikvs(
         disk_bytes_read,
         swa_files_skipped,
         end_pos: total_end,
+    })
+}
+
+/// Mount a single `.ikv` cartridge directly into a live `Kv256kPool` session at `sess.pos`
+/// (supports arbitrary non-page-aligned `sess.pos` from `0` up to `256K+`!).
+/// Uses `eng` ONLY as transient single-file scratch and shrinks `eng`'s dense KV right after!
+pub(crate) fn stitch_ikv_into_kv256k(
+    eng: &Engine,
+    pool: &mut Kv256kPool,
+    sess: &mut Kv256kSession,
+    cart: &MountedIkv,
+) -> Result<StitchTiming, String> {
+    let f_len = cart.n_tokens();
+    if f_len == 0 {
+        return Err("cannot mount empty .ikv cartridge".into());
+    }
+    let start_pos = sess.pos;
+    let end_pos = start_pos + f_len;
+    if end_pos + 64 >= pool.cfg.max_ctx {
+        return Err(format!(
+            "mounting {} ({f_len} tok) would exceed Kv256k ctx {} (current {})",
+            cart.header.source_name, pool.cfg.max_ctx, start_pos
+        ));
+    }
+    if f_len > eng.max_ctx {
+        return Err(format!(
+            "cartridge {} ({f_len} tok) exceeds transient unpack capacity ({} tok)",
+            cart.header.source_name, eng.max_ctx
+        ));
+    }
+
+    let t0 = Instant::now();
+    // Ensure `eng.swa_cap == EXT (1024)` and `eng.full_cap >= f_len` for exact ring/linear unpack
+    eng.reserve(f_len.max(EXT).min(eng.max_ctx), false);
+
+    let mut disk_bytes_read = 0u64;
+    // 1. Unpack Full KV into transient `eng.kv_full[0..f_len)`
+    disk_bytes_read += cart.mount_full_into_engine(eng, 0, 0)?;
+
+    // 2. Unpack SWA tail for global range `[swa_first .. end_pos)` into `eng.kv_swa` at `p % EXT`
+    let swa_win_start = end_pos.saturating_sub(EXT);
+    let swa_first = start_pos.max(swa_win_start);
+    let swa_nkeys = end_pos - swa_first;
+    let swa_loc_start = swa_first - start_pos;
+    if swa_nkeys > 0 {
+        disk_bytes_read += cart.mount_swa_range_into_engine(eng, start_pos, swa_loc_start, f_len)?;
+    }
+
+    // 3. Unpack CS tail into `eng.cs`
+    disk_bytes_read += cart.mount_cs_into_engine(eng)?;
+
+    // 4. Compress & append straight into `Kv256kPool` (with shared `pool.k_dc_mean`, `WHT-2bit-sketch`,
+    //    Tiered-SWA graduation, and FP16 CS rotation!)
+    pool.append_fp16_kv_from_engine(sess, 0, f_len, swa_first, swa_nkeys, true)?;
+
+    // 5. Immediately release transient dense FP16 scratch!
+    eng.shrink_kv();
+
+    Ok(StitchTiming {
+        mounted_tokens: f_len,
+        mount_decode_ms: t0.elapsed().as_secs_f64() * 1e3,
+        seam_ms: 0.0,
+        disk_bytes_read,
+        swa_files_skipped: 0,
+        end_pos,
     })
 }
 

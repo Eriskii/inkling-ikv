@@ -11,12 +11,13 @@
 //!   stale files into `.shadow-ikv/<hash>.ikv` in preemptible 256-token chunks (`< 200 ms` yield).
 
 use crate::harness::shadow::{read_indexable_file, ShadowState, ShadowStore};
-use crate::harness::telemetry::TokenTelemetry;
+use crate::harness::telemetry::{fmt_tok_compact, TokenTelemetry};
 use crate::ikv::{
     self, format_file_document, kv_bits_to_format, pack_tokens_to_ikv_preemptible,
-    stitch_mounted_ikvs, MountedIkv, PackOutcome,
+    stitch_ikv_into_kv256k, stitch_mounted_ikvs, MountedIkv, PackOutcome,
 };
 use inkling::engine::{Engine, HD, NKV, N_SLOT};
+use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
@@ -44,6 +45,8 @@ pub struct WorkerConfig {
     pub max_new: usize,
     pub temp: f32,
     pub no_shadow: bool,
+    pub sparse: bool,
+    pub top_k_pages: usize,
     pub system_prompt: String,
 }
 
@@ -51,6 +54,7 @@ pub struct WorkerConfig {
 pub enum ToolResultItem {
     Text {
         tool: String,
+        #[allow(dead_code)]
         target: String,
         body: String,
     },
@@ -96,6 +100,7 @@ pub enum WorkerEvent {
     Ready {
         vocab: usize,
         max_ctx: usize,
+        kv_mode_label: String,
     },
     InitError(String),
     ShadowStatus(ShadowWorkerStatus),
@@ -383,21 +388,71 @@ fn build_initial_system_text(system_prompt: &str, effort: f32) -> String {
     )
 }
 
+struct SparseBackend<'a> {
+    pool: Kv256kPool<'a>,
+    sess: Kv256kSession,
+}
+
+enum PrefillFirst {
+    Greedy(u32),
+    Logits(Vec<f32>),
+    DenseEngine(u32),
+}
+
 /// Prefill `toks` (preceded by any pending sampled token) at `fg.pos`, advancing `fg.pos`.
-/// If `logits_end` is true, computes logits + argmax for the last token and returns `Some(greedy_first)`.
+/// If `logits_end` is true, computes logits / argmax for the last token.
+#[allow(clippy::too_many_arguments)]
 fn fg_prefill(
     eng: &Engine,
+    mut sparse: Option<&mut SparseBackend<'_>>,
     fg: &mut FgState,
     toks: &[u32],
     is_sys: bool,
     logits_end: bool,
-) -> Result<Option<u32>, String> {
+    temp: f32,
+) -> Result<Option<PrefillFirst>, String> {
     let mut all: Vec<u32> = fg.pending.take().into_iter().collect();
     let pending_added = all.len();
     all.extend_from_slice(toks);
     if all.is_empty() {
         return Ok(None);
     }
+
+    if let Some(sb) = sparse.as_deref_mut() {
+        let end = fg.pos + all.len();
+        if end + 4 >= sb.pool.cfg.max_ctx {
+            return Err(format!(
+                "context window full ({end} / {} tok); run /clear to reset session",
+                sb.pool.cfg.max_ctx
+            ));
+        }
+        let mut out_first: Option<PrefillFirst> = None;
+        let last_idx = all.len() - 1;
+        for (i, &t) in all.iter().enumerate() {
+            let is_last = i == last_idx;
+            if is_last && logits_end {
+                if temp <= 0.0 {
+                    let pred = sb.pool.step_one(&mut sb.sess, t, true)?;
+                    out_first = Some(PrefillFirst::Greedy(pred));
+                } else {
+                    sb.sess.next_tok = t;
+                    let logits = sb.pool.step_single_logits(&mut sb.sess)?;
+                    out_first = Some(PrefillFirst::Logits(logits));
+                }
+            } else {
+                sb.pool.step_one(&mut sb.sess, t, false)?;
+            }
+        }
+        fg.pos = sb.sess.pos;
+        let new_non_pending = all.len().saturating_sub(pending_added);
+        if is_sys {
+            fg.telemetry.sys_tok += new_non_pending;
+        } else {
+            fg.telemetry.raw_text_tok += new_non_pending;
+        }
+        return Ok(out_first);
+    }
+
     let end = fg.pos + all.len();
     if end + 4 >= eng.max_ctx {
         return Err(format!(
@@ -435,11 +490,8 @@ fn fg_prefill(
     } else {
         fg.telemetry.raw_text_tok += new_non_pending;
     }
-    if pending_added > 0 {
-        // Pending token was already counted in `generated_tok` when emitted.
-    }
     if logits_end {
-        Ok(Some(eng.token_at(end)))
+        Ok(Some(PrefillFirst::DenseEngine(eng.token_at(end))))
     } else {
         Ok(None)
     }
@@ -447,6 +499,7 @@ fn fg_prefill(
 
 fn ensure_system_initialized(
     eng: &Engine,
+    mut sparse: Option<&mut SparseBackend<'_>>,
     tk: &Tokenizer,
     cfg: &WorkerConfig,
     fg: &mut FgState,
@@ -454,10 +507,43 @@ fn ensure_system_initialized(
     if fg.initialized {
         return Ok(());
     }
-    eng.reset();
     let sys_text = build_initial_system_text(&cfg.system_prompt, fg.effort);
     let sys_toks = tk.encode(&sys_text, true);
-    fg_prefill(eng, fg, &sys_toks, true, false)?;
+
+    if let Some(sb) = sparse.as_deref_mut() {
+        // Fast batched prefill of initial system prompt on transient `eng` scratch (~150 ms),
+        // calibrate `K_DC_MEAN`, load straight into `Kv256kPool`, and immediately shrink `eng`!
+        let prev_tail = eng.tail.get();
+        eng.tail.set(false);
+        eng.reset();
+        eng.reserve(sys_toks.len().max(64) + 64, false);
+        eng.ensure_batch(sys_toks.len().min(eng.chunk));
+        eng.set_tokens(0, &sys_toks);
+        let mut p0 = 0usize;
+        while p0 < sys_toks.len() {
+            let t = (sys_toks.len() - p0).min(eng.chunk);
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill(&cb, p0, t, false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p0 += t;
+        }
+        eng.release_batch();
+        eng.tail.set(prev_tail);
+
+        sb.pool.calibrate_dc_mean_from_engine(sys_toks.len());
+        sb.pool
+            .load_session_from_engine(&mut sb.sess, sys_toks.len(), 0)?;
+        eng.shrink_kv();
+
+        fg.pos = sb.sess.pos;
+        fg.telemetry.sys_tok = sys_toks.len();
+        fg.initialized = true;
+        return Ok(());
+    }
+
+    eng.reset();
+    fg_prefill(eng, None, fg, &sys_toks, true, false, cfg.temp)?;
     fg.initialized = true;
     Ok(())
 }
@@ -465,6 +551,7 @@ fn ensure_system_initialized(
 /// Mount an `.ikv` cartridge right at `fg.pos` inside an active user/tool message turn.
 fn fg_stitch_ikv(
     eng: &Engine,
+    mut sparse: Option<&mut SparseBackend<'_>>,
     fg: &mut FgState,
     ikv_path: &PathBuf,
 ) -> Result<(usize, f64, u64), String> {
@@ -474,15 +561,20 @@ fn fg_stitch_ikv(
     cart.validate_for_engine(eng)?;
     let n_toks = cart.n_tokens();
     let disk_bytes = cart.file_bytes;
-    let new_end = fg.pos + n_toks;
-    if new_end + 128 >= eng.max_ctx {
-        return Err(format!(
-            "mounting {} ({n_toks} tok) would exceed ctx {} (current {})",
-            cart.header.source_name, eng.max_ctx, fg.pos
-        ));
-    }
-    eng.reserve(new_end + 64, true);
-    let st = stitch_mounted_ikvs(eng, &[cart], fg.pos, 0)?;
+
+    let st = if let Some(sb) = sparse.as_deref_mut() {
+        stitch_ikv_into_kv256k(eng, &mut sb.pool, &mut sb.sess, &cart)?
+    } else {
+        let new_end = fg.pos + n_toks;
+        if new_end + 128 >= eng.max_ctx {
+            return Err(format!(
+                "mounting {} ({n_toks} tok) would exceed ctx {} (current {})",
+                cart.header.source_name, eng.max_ctx, fg.pos
+            ));
+        }
+        eng.reserve(new_end + 64, true);
+        stitch_mounted_ikvs(eng, &[cart], fg.pos, 0)?
+    };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     fg.pos = st.end_pos;
     fg.telemetry.mounted_ikv_tok += st.mounted_tokens;
@@ -644,14 +736,15 @@ impl StreamDecoder {
     }
 }
 
-/// Pipelined decode with live streaming deltas and per-token `cancel_gen` responsiveness.
+/// Pipelined dense or `Kv256k-Sparse` decode with live streaming deltas and per-token `cancel_gen`.
 #[allow(clippy::too_many_arguments)]
 fn fg_generate(
     eng: &Engine,
+    mut sparse: Option<&mut SparseBackend<'_>>,
     tk: &Tokenizer,
     cfg: &WorkerConfig,
     fg: &mut FgState,
-    first_greedy: u32,
+    first: PrefillFirst,
     ttft_ms: f64,
     cancel_gen: &AtomicBool,
     evt_tx: &Sender<WorkerEvent>,
@@ -659,9 +752,13 @@ fn fg_generate(
     let _ = evt_tx.send(WorkerEvent::StreamStart);
     cancel_gen.store(false, Ordering::Release);
 
+    let active_max_ctx = sparse
+        .as_ref()
+        .map(|s| s.pool.cfg.max_ctx)
+        .unwrap_or(eng.max_ctx);
     let max_gen = cfg
         .max_new
-        .min(eng.max_ctx.saturating_sub(fg.pos + 4));
+        .min(active_max_ctx.saturating_sub(fg.pos + 4));
     if max_gen == 0 {
         let _ = evt_tx.send(WorkerEvent::TurnComplete {
             thinking: String::new(),
@@ -684,12 +781,20 @@ fn fg_generate(
     let eos = tk.eos;
     let mut dec = StreamDecoder::new();
 
-    eng.release_batch();
+    if sparse.is_none() {
+        eng.release_batch();
+    }
     let t0 = Instant::now();
-    let mut tok = if sampler.greedy() {
-        first_greedy
-    } else {
-        sampler.sample(eng.logits())
+    let mut tok = match first {
+        PrefillFirst::Greedy(t) => t,
+        PrefillFirst::Logits(lg) => sampler.sample(&lg),
+        PrefillFirst::DenseEngine(g) => {
+            if sampler.greedy() {
+                g
+            } else {
+                sampler.sample(eng.logits())
+            }
+        }
     };
     let mut n = 1usize;
     let mut cancelled = cancel_gen.load(Ordering::Acquire);
@@ -711,10 +816,38 @@ fn fg_generate(
         emit_tok(tok, &mut dec);
     }
 
-    let ctx_left = |pos: usize| eng.max_ctx.saturating_sub(pos + 1);
+    let ctx_left = |pos: usize| active_max_ctx.saturating_sub(pos + 1);
     let mut stop = tok == eos || cancelled || n >= max_gen || ctx_left(fg.pos) < 3;
 
-    if sampler.greedy() {
+    if let Some(sb) = sparse.as_deref_mut() {
+        while !stop {
+            let next_res = if sampler.greedy() {
+                sb.pool.step_one(&mut sb.sess, tok, true)
+            } else {
+                sb.sess.next_tok = tok;
+                sb.pool
+                    .step_single_logits(&mut sb.sess)
+                    .map(|lg| sampler.sample(&lg))
+            };
+            match next_res {
+                Ok(next_tok) => {
+                    fg.pos = sb.sess.pos;
+                    tok = next_tok;
+                    n += 1;
+                    cancelled = cancel_gen.load(Ordering::Acquire);
+                    if tok != eos && !cancelled {
+                        emit_tok(tok, &mut dec);
+                    }
+                    stop = tok == eos || cancelled || n >= max_gen || ctx_left(fg.pos) < 3;
+                }
+                Err(e) => {
+                    let _ = evt_tx.send(WorkerEvent::Error(format!("Kv256k step error: {e}")));
+                    break;
+                }
+            }
+        }
+        fg.pending = Some(tok);
+    } else if sampler.greedy() {
         if stop {
             fg.pending = Some(tok);
         } else {
@@ -814,14 +947,80 @@ fn run_worker_thread(
         return;
     }
 
-    let eng = Engine::load(&cfg.model, cfg.ctx);
+    let eng_ctx = if cfg.sparse {
+        cfg.ctx.clamp(8192, 65536)
+    } else {
+        cfg.ctx
+    };
+    let eng = Engine::load(&cfg.model, eng_ctx);
     let tk = Tokenizer::load(&eng.g);
     let kv_format = kv_bits_to_format(cfg.kv_bits);
 
-    let mut fg = FgState::new(eng.max_ctx, cfg.effort);
+    let (mut sparse, active_max_ctx, kv_mode_label) = if cfg.sparse && eng.hgemm {
+        let pt = if cfg.ctx > 65536 { 128usize } else { 64usize };
+        let sparse_bits = if cfg.kv_bits == 4 { 4u32 } else { 3u32 };
+        let top_k = cfg.top_k_pages.clamp(1, 128);
+        let n_pages = cfg.ctx.div_ceil(pt) + 8;
+        let hot_pages = n_pages.min(4096);
+        let comp_pb = Kv256kPool::full_comp_page_bytes(pt, sparse_bits);
+        let sum_pb = Kv256kPool::summary_page_bytes_for(true);
+        let est_bytes = hot_pages * comp_pb + n_pages * sum_pb + (384usize << 20);
+        let max_mem_bytes = est_bytes.clamp(1usize << 30, 6usize << 30);
+        let pool_cfg = Kv256kConfig {
+            max_active_batch: 1,
+            max_ctx: cfg.ctx,
+            page_toks: pt,
+            kv_bits: sparse_bits,
+            top_k_pages: top_k,
+            use_centroids: true,
+            use_wht2_sketch: true,
+            use_tiered_swa: true,
+            swa_inner_fp16: false,
+            use_dc_mean: true,
+            duo: DuoHeadConfig::all_retrieval(),
+            max_mem_bytes,
+            sum_pool_pages: n_pages,
+            hot_full_pages: hot_pages,
+            chunk_cap: 0,
+        };
+        match Kv256kPool::try_new(&eng, pool_cfg) {
+            Ok(pool) => {
+                let bits_tag = if sparse_bits == 4 { "KV4" } else { "K3V2" };
+                let lbl = format!(
+                    "SPARSE {} ({bits_tag}·TopK={top_k})",
+                    fmt_tok_compact(cfg.ctx)
+                );
+                (
+                    Some(SparseBackend {
+                        pool,
+                        sess: Kv256kSession::new(0),
+                    }),
+                    cfg.ctx,
+                    lbl,
+                )
+            }
+            Err(e) => {
+                eprintln!("[harness] Kv256k-Sparse init failed ({e}); falling back to Dense FP16");
+                (
+                    None,
+                    eng.max_ctx,
+                    format!("DENSE {}", fmt_tok_compact(eng.max_ctx)),
+                )
+            }
+        }
+    } else {
+        (
+            None,
+            eng.max_ctx,
+            format!("DENSE {}", fmt_tok_compact(eng.max_ctx)),
+        )
+    };
+
+    let mut fg = FgState::new(active_max_ctx, cfg.effort);
     let _ = evt_tx.send(WorkerEvent::Ready {
         vocab: eng.n_vocab,
-        max_ctx: eng.max_ctx,
+        max_ctx: active_max_ctx,
+        kv_mode_label,
     });
     let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
 
@@ -873,7 +1072,9 @@ fn run_worker_thread(
                 WorkerCmd::SetEffort(new_eff) => {
                     fg.effort = new_eff.clamp(0.0, 1.0);
                     if fg.initialized {
-                        fg.ensure_restored(&eng);
+                        if sparse.is_none() {
+                            fg.ensure_restored(&eng);
+                        }
                         let eff_s = format_effort(fg.effort);
                         let msg = format!(
                             "<|message_system|><|content_text|>Thinking effort level: {eff_s}<|end_message|>"
@@ -884,7 +1085,9 @@ fn run_worker_thread(
                             fg.needs_close_model = false;
                         }
                         toks.extend(tk.encode(&msg, true));
-                        if let Err(e) = fg_prefill(&eng, &mut fg, &toks, true, false) {
+                        if let Err(e) =
+                            fg_prefill(&eng, sparse.as_mut(), &mut fg, &toks, true, false, cfg.temp)
+                        {
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         } else {
                             let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
@@ -896,6 +1099,10 @@ fn run_worker_thread(
                     )));
                 }
                 WorkerCmd::ClearSession => {
+                    if let Some(sb) = sparse.as_mut() {
+                        sb.pool.reset_session(&mut sb.sess);
+                        sb.pool.clear_dc_mean();
+                    }
                     fg.clear(&eng);
                     let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
                     let _ = evt_tx.send(WorkerEvent::Info("session context cleared".to_string()));
@@ -906,7 +1113,9 @@ fn run_worker_thread(
                     ikv_path,
                 } => {
                     emit_status(ShadowWorkerStatus::PausedGpuActive);
-                    fg.ensure_restored(&eng);
+                    if sparse.is_none() {
+                        fg.ensure_restored(&eng);
+                    }
 
                     // If not yet compiled, compile into `.shadow-ikv/` first (preserving fg KV!).
                     let ready_ikv: Result<PathBuf, String> = if let Some(p) = ikv_path {
@@ -914,6 +1123,7 @@ fn run_worker_thread(
                     } else {
                         compile_single_file_foreground(
                             &eng,
+                            sparse.is_some(),
                             &tk,
                             &mut fg,
                             &shadow,
@@ -926,7 +1136,9 @@ fn run_worker_thread(
 
                     match ready_ikv {
                         Ok(cart_path) => {
-                            if let Err(e) = ensure_system_initialized(&eng, &tk, &cfg, &mut fg) {
+                            if let Err(e) =
+                                ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                            {
                                 let _ = evt_tx.send(WorkerEvent::Error(e));
                             } else {
                                 let mut open = Vec::new();
@@ -941,12 +1153,28 @@ fn run_worker_thread(
                                     true,
                                 ));
                                 let close = tk.encode("\n<|end_message|>", true);
-                                if let Err(e) = fg_prefill(&eng, &mut fg, &open, false, false) {
+                                if let Err(e) = fg_prefill(
+                                    &eng,
+                                    sparse.as_mut(),
+                                    &mut fg,
+                                    &open,
+                                    false,
+                                    false,
+                                    cfg.temp,
+                                ) {
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                 } else {
-                                    match fg_stitch_ikv(&eng, &mut fg, &cart_path) {
+                                    match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &cart_path) {
                                         Ok((toks, ms, bytes)) => {
-                                            let _ = fg_prefill(&eng, &mut fg, &close, false, false);
+                                            let _ = fg_prefill(
+                                                &eng,
+                                                sparse.as_mut(),
+                                                &mut fg,
+                                                &close,
+                                                false,
+                                                false,
+                                                cfg.temp,
+                                            );
                                             let _ = evt_tx
                                                 .send(WorkerEvent::Telemetry(fg.telemetry.clone()));
                                             let _ = evt_tx.send(WorkerEvent::IkvMounted {
@@ -971,9 +1199,13 @@ fn run_worker_thread(
                 }
                 WorkerCmd::UserMessage { text } => {
                     emit_status(ShadowWorkerStatus::PausedGpuActive);
-                    fg.ensure_restored(&eng);
+                    if sparse.is_none() {
+                        fg.ensure_restored(&eng);
+                    }
                     let t_turn = Instant::now();
-                    if let Err(e) = ensure_system_initialized(&eng, &tk, &cfg, &mut fg) {
+                    if let Err(e) =
+                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                    {
                         let _ = evt_tx.send(WorkerEvent::Error(e));
                         continue;
                     }
@@ -984,12 +1216,14 @@ fn run_worker_thread(
                         fg.needs_close_model = false;
                     }
                     u_toks.extend(tk.encode(&u_str, true));
-                    match fg_prefill(&eng, &mut fg, &u_toks, false, true) {
+                    match fg_prefill(&eng, sparse.as_mut(), &mut fg, &u_toks, false, true, cfg.temp)
+                    {
                         Ok(Some(first)) => {
                             let ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;
                             let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
                             fg_generate(
                                 &eng,
+                                sparse.as_mut(),
                                 &tk,
                                 &cfg,
                                 &mut fg,
@@ -1007,9 +1241,13 @@ fn run_worker_thread(
                 }
                 WorkerCmd::ToolResultsBatch { items } => {
                     emit_status(ShadowWorkerStatus::PausedGpuActive);
-                    fg.ensure_restored(&eng);
+                    if sparse.is_none() {
+                        fg.ensure_restored(&eng);
+                    }
                     let t_turn = Instant::now();
-                    if let Err(e) = ensure_system_initialized(&eng, &tk, &cfg, &mut fg) {
+                    if let Err(e) =
+                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                    {
                         let _ = evt_tx.send(WorkerEvent::Error(e));
                         continue;
                     }
@@ -1046,16 +1284,22 @@ fn run_worker_thread(
                             } => {
                                 let head = format!("<|message_tool|>{tool}<|content_text|>");
                                 pending_toks.extend(tk.encode(&head, true));
-                                if let Err(e) =
-                                    fg_prefill(&eng, &mut fg, &pending_toks, false, false)
-                                {
+                                if let Err(e) = fg_prefill(
+                                    &eng,
+                                    sparse.as_mut(),
+                                    &mut fg,
+                                    &pending_toks,
+                                    false,
+                                    false,
+                                    cfg.temp,
+                                ) {
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                     failed = true;
                                     break;
                                 }
                                 pending_toks.clear();
 
-                                match fg_stitch_ikv(&eng, &mut fg, &ikv_path) {
+                                match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &ikv_path) {
                                     Ok((toks, ms, bytes)) => {
                                         let _ = evt_tx.send(WorkerEvent::IkvMounted {
                                             rel_path: rel_path.clone(),
@@ -1078,12 +1322,21 @@ fn run_worker_thread(
                         continue;
                     }
 
-                    match fg_prefill(&eng, &mut fg, &pending_toks, false, true) {
+                    match fg_prefill(
+                        &eng,
+                        sparse.as_mut(),
+                        &mut fg,
+                        &pending_toks,
+                        false,
+                        true,
+                        cfg.temp,
+                    ) {
                         Ok(Some(first)) => {
                             let ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;
                             let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
                             fg_generate(
                                 &eng,
+                                sparse.as_mut(),
                                 &tk,
                                 &cfg,
                                 &mut fg,
@@ -1141,7 +1394,9 @@ fn run_worker_thread(
         };
 
         // Ensure foreground KV is safely backed up within the 512 MiB / 16K tok cap before touching GPU!
-        if fg.pos > 0 && fg.backup.is_none() {
+        // In `Kv256k-Sparse` mode, the foreground conversation lives inside `Kv256kPool`'s own GPU
+        // buffers — completely isolated from `eng`, so ZERO backup RAM and ZERO 16K cap apply!
+        if sparse.is_none() && fg.pos > 0 && fg.backup.is_none() {
             match FgKvBackup::capture(&eng, fg.pos) {
                 Some(bk) => {
                     fg.backup = Some(bk);
@@ -1237,6 +1492,11 @@ fn run_worker_thread(
             },
         );
 
+        if sparse.is_some() {
+            // Release transient dense KV scratch used by idle packer immediately!
+            eng.shrink_kv();
+        }
+
         match outcome {
             Ok(PackOutcome::Preempted) => {
                 if let Ok(mut s) = shadow.lock() {
@@ -1281,6 +1541,7 @@ fn run_worker_thread(
 #[allow(clippy::too_many_arguments)]
 fn compile_single_file_foreground(
     eng: &Engine,
+    is_sparse: bool,
     tk: &Tokenizer,
     fg: &mut FgState,
     shadow: &Arc<Mutex<ShadowStore>>,
@@ -1295,15 +1556,15 @@ fn compile_single_file_foreground(
     let file_toks = tk.encode(&doc_text, false);
     if file_toks.is_empty() || file_toks.len() + 64 > eng.max_ctx {
         return Err(format!(
-            "{rel_path} ({} tok) does not fit in ctx {}",
+            "{rel_path} ({} tok) does not fit in transient pack ctx {}",
             file_toks.len(),
             eng.max_ctx
         ));
     }
 
-    // Back up foreground KV if non-empty so compiling this file never clobbers the session!
+    // Back up foreground KV if non-empty in dense mode; sparse mode lives in isolated Kv256kPool!
     let mut temp_backup = None;
-    if fg.pos > 0 {
+    if !is_sparse && fg.pos > 0 {
         temp_backup = Some(
             FgKvBackup::capture(eng, fg.pos).ok_or_else(|| {
                 format!(
@@ -1339,6 +1600,8 @@ fn compile_single_file_foreground(
 
     if let Some(bk) = temp_backup {
         bk.restore(eng);
+    } else if is_sparse {
+        eng.shrink_kv();
     }
 
     let metrics = res?;
