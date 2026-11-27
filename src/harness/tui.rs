@@ -14,8 +14,8 @@ use crate::harness::shadow::{ShadowEntry, ShadowState, ShadowStore};
 use crate::harness::telemetry::{fmt_bytes_compact, fmt_tok_compact, TokenTelemetry};
 use crate::harness::tools::{
     exec_delete_file, exec_edit_file, exec_list_files, exec_read_file_text, exec_run_command,
-    exec_search_files, exec_write_file, extract_tool_calls, strip_tool_call_blocks, CmdOutput,
-    ParsedToolCall,
+    exec_search_files, exec_write_file, extract_tool_calls, parse_native_tool_call,
+    strip_tool_call_blocks, CmdOutput, ParsedToolCall,
 };
 use crate::harness::worker::{
     ShadowWorkerStatus, ToolResultItem, WorkerCmd, WorkerEvent, WorkerHandle,
@@ -485,6 +485,7 @@ impl AgentApp {
                 WorkerEvent::TurnComplete {
                     thinking,
                     text,
+                    native_tool_calls,
                     gen_toks,
                     gen_tps,
                     ttft_ms,
@@ -503,11 +504,13 @@ impl AgentApp {
                         );
                     }
 
-                    let parsed_calls = if cancelled {
-                        Vec::new()
-                    } else {
-                        extract_tool_calls(&text)
-                    };
+                    let mut parsed_calls = Vec::new();
+                    if !cancelled {
+                        for (hint, payload) in native_tool_calls {
+                            parsed_calls.push(parse_native_tool_call(&hint, &payload));
+                        }
+                        parsed_calls.extend(extract_tool_calls(&text));
+                    }
 
                     let prose = strip_tool_call_blocks(&text);
                     if !prose.is_empty() {

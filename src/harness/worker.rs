@@ -121,6 +121,7 @@ pub enum WorkerEvent {
     TurnComplete {
         thinking: String,
         text: String,
+        native_tool_calls: Vec<(String, String)>,
         gen_toks: usize,
         gen_tps: f64,
         ttft_ms: f64,
@@ -374,8 +375,10 @@ fn format_effort(e: f32) -> String {
 
 fn build_initial_system_text(system_prompt: &str, effort: f32) -> String {
     let eff = format_effort(effort);
+    let tool_specs = crate::harness::tools::build_tool_declare_json();
     format!(
-        "<|message_system|><|content_text|>{system_prompt}<|end_message|>\
+        "<|message_system|>tool_declare<|content_xml|>{tool_specs}<|end_message|>\
+         <|message_system|><|content_text|>{system_prompt}<|end_message|>\
          <|message_system|><|content_text|>Thinking effort level: {eff}<|end_message|>"
     )
 }
@@ -488,63 +491,155 @@ fn fg_stitch_ikv(
     Ok((st.mounted_tokens, elapsed_ms, disk_bytes))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeMode {
+    /// Right after `<|message_model|>`: captures optional native tool name before `<|content_*|>`.
+    Header,
+    Thinking,
+    Text,
+    ToolJson,
+    ToolText,
+}
+
 struct StreamDecoder {
-    think_buf: Vec<u8>,
-    text_buf: Vec<u8>,
-    in_thinking: bool,
+    buf: Vec<u8>,
+    mode: DecodeMode,
+    header_name: String,
+    tool_payload: String,
+    tool_progress_marks: usize,
     full_thinking: String,
     full_text: String,
+    native_tool_calls: Vec<(String, String)>,
 }
 
 impl StreamDecoder {
     fn new() -> Self {
         Self {
-            think_buf: Vec::new(),
-            text_buf: Vec::new(),
-            in_thinking: false,
+            buf: Vec::new(),
+            mode: DecodeMode::Header,
+            header_name: String::new(),
+            tool_payload: String::new(),
+            tool_progress_marks: 0,
             full_thinking: String::new(),
             full_text: String::new(),
+            native_tool_calls: Vec::new(),
         }
+    }
+
+    fn flush_open_tool_call(&mut self) {
+        if matches!(self.mode, DecodeMode::ToolJson | DecodeMode::ToolText) {
+            let payload = std::mem::take(&mut self.tool_payload);
+            let hint = self.header_name.trim().to_string();
+            if !payload.trim().is_empty() || !hint.is_empty() {
+                self.native_tool_calls.push((hint, payload));
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        self.flush_open_tool_call();
     }
 
     fn push(&mut self, tk: &Tokenizer, tok: u32) -> (String, String) {
         if tk.is_special(tok) {
+            self.buf.clear();
             let raw = tk.decode_bytes(tok);
             let s = String::from_utf8_lossy(&raw);
             match s.as_ref() {
-                "<|content_thinking|>" => self.in_thinking = true,
-                "<|content_text|>" | "<|end_message|>" => self.in_thinking = false,
-                "<|message_model|>" | "<|content_model_end_sampling|>" => {}
-                _ => {}
+                "<|message_model|>" => {
+                    self.flush_open_tool_call();
+                    self.mode = DecodeMode::Header;
+                    self.header_name.clear();
+                    self.tool_payload.clear();
+                    self.tool_progress_marks = 0;
+                    return (String::new(), String::new());
+                }
+                "<|content_thinking|>" => {
+                    self.mode = DecodeMode::Thinking;
+                    self.header_name.clear();
+                    return (String::new(), String::new());
+                }
+                "<|content_text|>" => {
+                    self.mode = DecodeMode::Text;
+                    self.header_name.clear();
+                    return (String::new(), String::new());
+                }
+                "<|content_invoke_tool_json|>" => {
+                    self.mode = DecodeMode::ToolJson;
+                    self.tool_payload.clear();
+                    self.tool_progress_marks = 0;
+                    let label = self.header_name.trim();
+                    let note = if label.is_empty() {
+                        " [calling tool...]".to_string()
+                    } else {
+                        format!(" [calling {label}...]")
+                    };
+                    return (note, String::new());
+                }
+                "<|content_invoke_tool_text|>" => {
+                    self.mode = DecodeMode::ToolText;
+                    self.tool_payload.clear();
+                    self.tool_progress_marks = 0;
+                    let label = self.header_name.trim();
+                    let note = if label.is_empty() {
+                        " [calling tool...]".to_string()
+                    } else {
+                        format!(" [calling {label}...]")
+                    };
+                    return (note, String::new());
+                }
+                "<|end_message|>" | "<|content_model_end_sampling|>" => {
+                    self.flush_open_tool_call();
+                    self.mode = DecodeMode::Header;
+                    self.header_name.clear();
+                    self.tool_payload.clear();
+                    self.tool_progress_marks = 0;
+                    return (String::new(), String::new());
+                }
+                _ => return (String::new(), String::new()),
             }
-            return (String::new(), String::new());
         }
         let bytes = tk.decode_bytes(tok);
-        let (buf, acc) = if self.in_thinking {
-            (&mut self.think_buf, &mut self.full_thinking)
-        } else {
-            (&mut self.text_buf, &mut self.full_text)
-        };
-        buf.extend_from_slice(&bytes);
-        let valid = match std::str::from_utf8(buf) {
-            Ok(_) => buf.len(),
+        self.buf.extend_from_slice(&bytes);
+        let valid = match std::str::from_utf8(&self.buf) {
+            Ok(_) => self.buf.len(),
             Err(e) => e.valid_up_to(),
         };
         let emitted = if valid > 0 {
-            let s = std::str::from_utf8(&buf[..valid]).unwrap_or("").to_string();
-            buf.drain(..valid);
-            acc.push_str(&s);
+            let s = std::str::from_utf8(&self.buf[..valid])
+                .unwrap_or("")
+                .to_string();
+            self.buf.drain(..valid);
             s
         } else {
-            if buf.len() > 8 {
-                buf.clear();
+            if self.buf.len() > 8 {
+                self.buf.clear();
             }
-            String::new()
+            return (String::new(), String::new());
         };
-        if self.in_thinking {
-            (emitted, String::new())
-        } else {
-            (String::new(), emitted)
+        match self.mode {
+            DecodeMode::Header => {
+                self.header_name.push_str(&emitted);
+                (String::new(), String::new())
+            }
+            DecodeMode::Thinking => {
+                self.full_thinking.push_str(&emitted);
+                (emitted, String::new())
+            }
+            DecodeMode::Text => {
+                self.full_text.push_str(&emitted);
+                (String::new(), emitted)
+            }
+            DecodeMode::ToolJson | DecodeMode::ToolText => {
+                self.tool_payload.push_str(&emitted);
+                let marks = self.tool_payload.len() / 256;
+                if marks > self.tool_progress_marks {
+                    self.tool_progress_marks = marks;
+                    (".".to_string(), String::new())
+                } else {
+                    (String::new(), String::new())
+                }
+            }
         }
     }
 }
@@ -571,6 +666,7 @@ fn fg_generate(
         let _ = evt_tx.send(WorkerEvent::TurnComplete {
             thinking: String::new(),
             text: "(context full; run /clear)".to_string(),
+            native_tool_calls: Vec::new(),
             gen_toks: 0,
             gen_tps: 0.0,
             ttft_ms,
@@ -679,6 +775,7 @@ fn fg_generate(
         fg.pending = Some(tok);
     }
 
+    dec.finish();
     let hit_max_new = !cancelled && tok != eos && n >= max_gen;
     fg.needs_close_model = tok != eos;
     fg.telemetry.generated_tok += n;
@@ -688,6 +785,7 @@ fn fg_generate(
     let _ = evt_tx.send(WorkerEvent::TurnComplete {
         thinking: dec.full_thinking.trim().to_string(),
         text: dec.full_text.trim().to_string(),
+        native_tool_calls: dec.native_tool_calls,
         gen_toks: n,
         gen_tps,
         ttft_ms,
@@ -782,7 +880,7 @@ fn run_worker_thread(
                         );
                         let mut toks = Vec::new();
                         if fg.needs_close_model {
-                            toks.push(tk.eos);
+                            toks.extend(tk.encode("<|end_message|><|content_model_end_sampling|>", true));
                             fg.needs_close_model = false;
                         }
                         toks.extend(tk.encode(&msg, true));
@@ -833,7 +931,7 @@ fn run_worker_thread(
                             } else {
                                 let mut open = Vec::new();
                                 if fg.needs_close_model {
-                                    open.push(tk.eos);
+                                    open.extend(tk.encode("<|end_message|><|content_model_end_sampling|>", true));
                                     fg.needs_close_model = false;
                                 }
                                 open.extend(tk.encode(
@@ -882,7 +980,7 @@ fn run_worker_thread(
                     let u_str = format!("<|message_user|><|content_text|>{text}<|end_message|>");
                     let mut u_toks = Vec::new();
                     if fg.needs_close_model {
-                        u_toks.push(tk.eos);
+                        u_toks.extend(tk.encode("<|end_message|><|content_model_end_sampling|>", true));
                         fg.needs_close_model = false;
                     }
                     u_toks.extend(tk.encode(&u_str, true));
@@ -916,33 +1014,38 @@ fn run_worker_thread(
                         continue;
                     }
 
-                    // Coalesce contiguous text tokens into one prefill pass (only splitting around
-                    // live `.ikv` stitches) — avoids 3x weight reads per tool turn!
+                    // Emit Inkling-native `<|message_tool|>{fn}<|content_text|>{body}<|end_message|>`
+                    // messages, coalesced into one prefill pass (only splitting around live `.ikv`
+                    // stitches!).
                     let mut pending_toks: Vec<u32> = Vec::new();
                     if fg.needs_close_model {
-                        pending_toks.push(tk.eos);
+                        pending_toks.extend(
+                            tk.encode("<|end_message|><|content_model_end_sampling|>", true),
+                        );
                         fg.needs_close_model = false;
                     }
-                    pending_toks.extend(tk.encode("<|message_user|><|content_text|>", true));
 
                     let mut failed = false;
                     for item in items {
                         match item {
-                            ToolResultItem::Text { tool, target, body } => {
-                                let chunk = format!(
-                                    "<tool_result tool=\"{tool}\" target=\"{target}\">\n{body}\n</tool_result>\n"
-                                );
-                                pending_toks.extend(tk.encode(&chunk, false));
+                            ToolResultItem::Text { tool, target: _, body } => {
+                                let content_tok = if tool == "parse_error" {
+                                    "<|content_tool_error|>"
+                                } else {
+                                    "<|content_text|>"
+                                };
+                                let head = format!("<|message_tool|>{tool}{content_tok}");
+                                pending_toks.extend(tk.encode(&head, true));
+                                pending_toks.extend(tk.encode(&body, false));
+                                pending_toks.extend(tk.encode("<|end_message|>", true));
                             }
                             ToolResultItem::MountIkv {
                                 tool,
                                 rel_path,
                                 ikv_path,
                             } => {
-                                pending_toks.extend(tk.encode(
-                                    &format!("<tool_result tool=\"{tool}\" path=\"{rel_path}\">\n"),
-                                    false,
-                                ));
+                                let head = format!("<|message_tool|>{tool}<|content_text|>");
+                                pending_toks.extend(tk.encode(&head, true));
                                 if let Err(e) =
                                     fg_prefill(&eng, &mut fg, &pending_toks, false, false)
                                 {
@@ -967,7 +1070,7 @@ fn run_worker_thread(
                                         pending_toks.extend(tk.encode(&fallback, false));
                                     }
                                 }
-                                pending_toks.extend(tk.encode("\n</tool_result>\n", false));
+                                pending_toks.extend(tk.encode("<|end_message|>", true));
                             }
                         }
                     }
@@ -975,7 +1078,6 @@ fn run_worker_thread(
                         continue;
                     }
 
-                    pending_toks.extend(tk.encode("<|end_message|>", true));
                     match fg_prefill(&eng, &mut fg, &pending_toks, false, true) {
                         Ok(Some(first)) => {
                             let ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;

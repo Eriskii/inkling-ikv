@@ -375,7 +375,10 @@ impl ParsedToolCall {
     }
 }
 
-fn parse_tool_json_object(raw_block: &str) -> Result<ParsedToolCall, String> {
+fn parse_tool_json_with_hint(
+    raw_block: &str,
+    hint_name: Option<&str>,
+) -> Result<ParsedToolCall, String> {
     let mut trimmed = raw_block.trim();
     if let Some(rest) = trimmed.strip_prefix("```json") {
         trimmed = rest.trim();
@@ -389,31 +392,57 @@ fn parse_tool_json_object(raw_block: &str) -> Result<ParsedToolCall, String> {
     let val = parse_json(trimmed)?;
     let tool = val
         .get_str_any(&["tool", "name"])
-        .ok_or_else(|| "tool_call JSON missing \"tool\" field".to_string())?;
+        .or_else(|| {
+            hint_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| "tool_call JSON missing \"name\"/\"tool\" field".to_string())?;
+
+    // Native Inkling tool calls wrap parameters in `{"name":"...","args":{...}}`.
+    // Also tolerate `"arguments"` (object or stringified JSON) and flat top-level keys!
+    let parsed_str_args: Option<JsonValue> = match val.get("args").or_else(|| val.get("arguments")) {
+        Some(JsonValue::String(s)) => parse_json(s.trim()).ok(),
+        _ => None,
+    };
+    let params: &JsonValue = match val.get("args").or_else(|| val.get("arguments")) {
+        Some(obj @ JsonValue::Object(_)) => obj,
+        _ => parsed_str_args.as_ref().unwrap_or(&val),
+    };
+
+    let get_str = |keys: &[&str]| -> Option<String> {
+        params.get_str_any(keys).or_else(|| val.get_str_any(keys))
+    };
+    let get_usize = |key: &str| -> Option<usize> {
+        params
+            .get(key)
+            .and_then(|v| v.as_usize())
+            .or_else(|| val.get(key).and_then(|v| v.as_usize()))
+    };
+    let get_bool = |key: &str| -> Option<bool> {
+        params
+            .get(key)
+            .and_then(|v| v.as_bool())
+            .or_else(|| val.get(key).and_then(|v| v.as_bool()))
+    };
 
     match tool.as_str() {
         "list_files" => {
-            let path = val
-                .get_str_any(&["path", "dir"])
-                .unwrap_or_else(|| ".".to_string());
-            let max_depth = val.get("max_depth").and_then(|v| v.as_usize()).unwrap_or(6);
+            let path = get_str(&["path", "dir"]).unwrap_or_else(|| ".".to_string());
+            let max_depth = get_usize("max_depth").unwrap_or(6);
             Ok(ParsedToolCall::ListFiles { path, max_depth })
         }
         "search_files" => {
-            let path = val
-                .get_str_any(&["path", "dir"])
-                .unwrap_or_else(|| ".".to_string());
-            let pattern = val
-                .get_str_any(&["pattern", "query", "text"])
+            let path = get_str(&["path", "dir"]).unwrap_or_else(|| ".".to_string());
+            let pattern = get_str(&["pattern", "query", "text"])
                 .ok_or_else(|| "search_files requires \"pattern\"".to_string())?;
             Ok(ParsedToolCall::SearchFiles { path, pattern })
         }
         "read_file" => {
-            let path = val
-                .get_str_any(&["path", "file"])
+            let path = get_str(&["path", "file"])
                 .ok_or_else(|| "read_file requires \"path\"".to_string())?;
-            let start_line = val.get("start_line").and_then(|v| v.as_usize());
-            let end_line = val.get("end_line").and_then(|v| v.as_usize());
+            let start_line = get_usize("start_line");
+            let end_line = get_usize("end_line");
             Ok(ParsedToolCall::ReadFile {
                 path,
                 start_line,
@@ -421,19 +450,13 @@ fn parse_tool_json_object(raw_block: &str) -> Result<ParsedToolCall, String> {
             })
         }
         "edit_file" => {
-            let path = val
-                .get_str_any(&["path", "file"])
+            let path = get_str(&["path", "file"])
                 .ok_or_else(|| "edit_file requires \"path\"".to_string())?;
-            let old_str = val
-                .get_str_any(&["old_str", "old_text", "target", "find"])
+            let old_str = get_str(&["old_str", "old_text", "target", "find"])
                 .ok_or_else(|| "edit_file requires \"old_str\"".to_string())?;
-            let new_str = val
-                .get_str_any(&["new_str", "new_text", "replacement", "replace"])
+            let new_str = get_str(&["new_str", "new_text", "replacement", "replace"])
                 .ok_or_else(|| "edit_file requires \"new_str\"".to_string())?;
-            let replace_all = val
-                .get("replace_all")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let replace_all = get_bool("replace_all").unwrap_or(false);
             Ok(ParsedToolCall::EditFile {
                 path,
                 old_str,
@@ -442,28 +465,41 @@ fn parse_tool_json_object(raw_block: &str) -> Result<ParsedToolCall, String> {
             })
         }
         "write_file" => {
-            let path = val
-                .get_str_any(&["path", "file"])
+            let path = get_str(&["path", "file"])
                 .ok_or_else(|| "write_file requires \"path\"".to_string())?;
-            let content = val
-                .get_str_any(&["content", "text"])
+            let content = get_str(&["content", "text"])
                 .ok_or_else(|| "write_file requires \"content\"".to_string())?;
             Ok(ParsedToolCall::WriteFile { path, content })
         }
         "delete_file" => {
-            let path = val
-                .get_str_any(&["path", "file"])
+            let path = get_str(&["path", "file"])
                 .ok_or_else(|| "delete_file requires \"path\"".to_string())?;
             Ok(ParsedToolCall::DeleteFile { path })
         }
         "run_command" => {
-            let command = val
-                .get_str_any(&["command", "cmd"])
+            let command = get_str(&["command", "cmd"])
                 .ok_or_else(|| "run_command requires \"command\"".to_string())?;
             Ok(ParsedToolCall::RunCommand { command })
         }
         other => Err(format!("unknown tool '{other}'")),
     }
+}
+
+fn parse_tool_json_object(raw_block: &str) -> Result<ParsedToolCall, String> {
+    parse_tool_json_with_hint(raw_block, None)
+}
+
+/// Parse an Inkling-native `<|message_model|>{hint_name}<|content_invoke_tool_json|>{raw_payload}` call.
+pub fn parse_native_tool_call(
+    hint_name: &str,
+    raw_payload: &str,
+) -> Result<ParsedToolCall, String> {
+    let hint = if hint_name.trim().is_empty() {
+        None
+    } else {
+        Some(hint_name.trim())
+    };
+    parse_tool_json_with_hint(raw_payload, hint)
 }
 
 /// Extract all `<tool_call>...</tool_call>` blocks from visible assistant text.
@@ -520,22 +556,31 @@ pub fn strip_tool_call_blocks(text: &str) -> String {
     out.trim().to_string()
 }
 
+/// Native Inkling 2 `tool_declare` JSON payload matching `tokenizer.chat_template` byte-for-byte
+/// (`<|message_system|>tool_declare<|content_xml|>{json}<|end_message|>`).
+pub fn build_tool_declare_json() -> &'static str {
+    concat!(
+        "[",
+        "{\"description\":\"Delete a file from disk (requires user approval).\",\"name\":\"delete_file\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"Path to the file to delete\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},",
+        "{\"description\":\"Replace exact text in an existing file.\",\"name\":\"edit_file\",\"parameters\":{\"properties\":{\"new_str\":{\"description\":\"Replacement text\",\"type\":\"string\"},\"old_str\":{\"description\":\"Exact unique substring to replace\",\"type\":\"string\"},\"path\":{\"description\":\"Path to the file to edit\",\"type\":\"string\"},\"replace_all\":{\"description\":\"Replace all matches instead of requiring a single match\",\"type\":\"boolean\"}},\"required\":[\"new_str\",\"old_str\",\"path\"],\"type\":\"object\"},\"type\":\"function\"},",
+        "{\"description\":\"List files and subdirectories in a directory.\",\"name\":\"list_files\",\"parameters\":{\"properties\":{\"max_depth\":{\"description\":\"Maximum recursion depth (default 6)\",\"type\":\"integer\"},\"path\":{\"description\":\"Directory path relative to workspace (default '.')\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},",
+        "{\"description\":\"Read a file (prefer whole-file reads; cached .ikv files mount in milliseconds).\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"end_line\":{\"description\":\"Optional 1-based inclusive end line\",\"type\":\"integer\"},\"path\":{\"description\":\"File path to read\",\"type\":\"string\"},\"start_line\":{\"description\":\"Optional 1-based inclusive start line\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},",
+        "{\"description\":\"Run a shell command in the workspace (requires user approval).\",\"name\":\"run_command\",\"parameters\":{\"properties\":{\"command\":{\"description\":\"Shell command to execute\",\"type\":\"string\"}},\"required\":[\"command\"],\"type\":\"object\"},\"type\":\"function\"},",
+        "{\"description\":\"Search files for a literal text pattern.\",\"name\":\"search_files\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"Directory or file path to search (default '.')\",\"type\":\"string\"},\"pattern\":{\"description\":\"Exact substring pattern to find\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"},",
+        "{\"description\":\"Create or overwrite a file with the given content.\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"Full file content to write\",\"type\":\"string\"},\"path\":{\"description\":\"Path to the file to write\",\"type\":\"string\"}},\"required\":[\"content\",\"path\"],\"type\":\"object\"},\"type\":\"function\"}",
+        "]"
+    )
+}
+
 pub fn build_system_prompt(workdir_name: &str) -> String {
     format!(
         "You are Inkling, a precise local software engineering agent operating in workspace `{workdir_name}`.\n\
-         When you need to inspect or modify files or run a command, emit one or more tool calls using ONLY this exact XML+JSON format:\n\
-         <tool_call>{{\"tool\":\"list_files\",\"path\":\".\"}}</tool_call>\n\
-         <tool_call>{{\"tool\":\"search_files\",\"path\":\".\",\"pattern\":\"fn main\"}}</tool_call>\n\
-         <tool_call>{{\"tool\":\"read_file\",\"path\":\"src/main.rs\"}}</tool_call>\n\
-         <tool_call>{{\"tool\":\"edit_file\",\"path\":\"src/main.rs\",\"old_str\":\"exact old\",\"new_str\":\"exact new\"}}</tool_call>\n\
-         <tool_call>{{\"tool\":\"write_file\",\"path\":\"src/new.rs\",\"content\":\"file content\"}}</tool_call>\n\
-         <tool_call>{{\"tool\":\"delete_file\",\"path\":\"old.tmp\"}}</tool_call>\n\
-         <tool_call>{{\"tool\":\"run_command\",\"command\":\"cargo check\"}}</tool_call>\n\
          Rules:\n\
-         - Prefer `read_file` on whole files (cached .ikv files mount in milliseconds without re-prefill).\n\
+         - Use the declared tools to inspect, create, edit, and test files in the workspace.\n\
+         - Prefer `read_file` on whole files without line ranges when possible (cached .ikv files mount directly into KV memory in milliseconds).\n\
          - Use exact, unique `old_str` context in `edit_file`.\n\
-         - Wait for `<tool_result>` before making claims about file contents or command output.\n\
-         - When done, reply concisely without any `<tool_call>` block."
+         - Always wait for tool results before making claims about file contents or command output.\n\
+         - When finished, reply concisely to the user."
     )
 }
 

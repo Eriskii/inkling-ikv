@@ -174,7 +174,8 @@ mod tests {
     use super::shadow::{ShadowState, ShadowStore, MAX_SHADOW_FILE_BYTES};
     use super::telemetry::TokenTelemetry;
     use super::tools::{
-        exec_edit_file, extract_tool_calls, strip_tool_call_blocks, ParsedToolCall,
+        build_tool_declare_json, exec_edit_file, extract_tool_calls, parse_json,
+        parse_native_tool_call, strip_tool_call_blocks, ParsedToolCall,
     };
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
@@ -591,5 +592,48 @@ mod tests {
         assert!(bar.contains("800 computed"));
         assert!(bar.contains("97.7% skipped"));
         assert!(bar.contains("SWA 1.0K / Glob 35.2K"));
+    }
+
+    #[test]
+    fn test_native_inkling_tool_declare_and_parsing() {
+        // 1. tool_declare schema must be valid JSON containing all 7 tools
+        let schema = parse_json(build_tool_declare_json()).expect("valid tool_declare JSON");
+        match schema {
+            super::tools::JsonValue::Array(items) => assert_eq!(items.len(), 7),
+            other => panic!("expected array of 7 tool specs, got {other:?}"),
+        }
+
+        // 2. Native Inkling `{"name":"...","args":{...}}` format
+        let c1 = parse_native_tool_call(
+            "list_files",
+            r#"{"name":"list_files","args":{"path":"."}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c1,
+            ParsedToolCall::ListFiles {
+                path: ".".into(),
+                max_depth: 6,
+            }
+        );
+
+        // 3. Flat format `{"name":"list_files","path":"."}` (seen in live Inkling output)
+        let c2 = parse_native_tool_call("list_files", r#"{"name":"list_files","path":"."}"#)
+            .unwrap();
+        assert_eq!(c2, c1);
+
+        // 4. Header-hint-only args `{"path":"a.js","content":"hi"}` + trailing comma tolerance
+        let c3 = parse_native_tool_call(
+            "write_file",
+            r#"{"path":"a.js","content":"hi",}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c3,
+            ParsedToolCall::WriteFile {
+                path: "a.js".into(),
+                content: "hi".into(),
+            }
+        );
     }
 }
