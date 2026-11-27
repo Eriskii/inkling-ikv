@@ -344,6 +344,7 @@ fn main() {
                 shadow_dir: o.shadow_dir,
                 model: o.model,
                 ctx,
+                ctx_set: o.ctx_set,
                 max_new,
                 kv_bits: o.kv_bits,
                 effort,

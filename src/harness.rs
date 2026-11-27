@@ -30,6 +30,7 @@ pub struct HarnessOpts {
     pub shadow_dir: Option<String>,
     pub model: String,
     pub ctx: usize,
+    pub ctx_set: bool,
     pub max_new: usize,
     pub kv_bits: u32,
     pub effort: f32,
@@ -112,6 +113,7 @@ pub fn run_harness(opts: HarnessOpts) {
     let worker_cfg = WorkerConfig {
         model: opts.model.clone(),
         ctx: opts.ctx,
+        ctx_set: opts.ctx_set,
         kv_bits: opts.kv_bits,
         effort: opts.effort,
         max_new: opts.max_new,
@@ -652,5 +654,51 @@ mod tests {
                 content: "hi".into(),
             }
         );
+    }
+
+    #[test]
+    fn test_search_files_alternation_and_ctx_limits() {
+        let root = TestDir::new("search_alt");
+        let workdir = root.path();
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        std::fs::write(
+            workdir.join("src/sample.rs"),
+            "struct AgentApp {}\nfn handle_slash() {}\n// /help and /clear\n",
+        )
+        .unwrap();
+
+        let out = super::tools::exec_search_files(
+            &workdir.join("src/sample.rs"),
+            workdir,
+            "/help|/clear|handle_slash|AgentApp",
+        )
+        .unwrap();
+        assert!(out.contains("src/sample.rs:1: struct AgentApp {}"));
+        assert!(out.contains("src/sample.rs:2: fn handle_slash() {}"));
+        assert!(out.contains("src/sample.rs:3: // /help and /clear"));
+
+        let out_esc = super::tools::exec_search_files(
+            &workdir.join("src/sample.rs"),
+            workdir,
+            r"AgentApp\|handle_slash",
+        )
+        .unwrap();
+        assert!(out_esc.contains("AgentApp"));
+        assert!(out_esc.contains("handle_slash"));
+
+        let none = super::tools::exec_search_files(
+            &workdir.join("src/sample.rs"),
+            workdir,
+            "definitely_missing_xyz",
+        )
+        .unwrap();
+        assert!(none.starts_with("(no matches"));
+
+        // Verify Dense & Sparse ctx sizing honors `-c 128000` (not clamped to 65536!)
+        assert_eq!(super::worker::resolve_engine_ctx(128000, false), 128000);
+        assert_eq!(super::worker::resolve_engine_ctx(32768, false), 32768);
+        assert_eq!(super::worker::resolve_engine_ctx(300000, false), 262016);
+        assert_eq!(super::worker::resolve_sparse_ctx(128000, true, true), 128000);
+        assert_eq!(super::worker::resolve_sparse_ctx(32768, false, false), 262144);
     }
 }

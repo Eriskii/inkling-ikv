@@ -566,7 +566,7 @@ pub fn build_tool_declare_json() -> &'static str {
         "{\"description\":\"List files and subdirectories in a directory.\",\"name\":\"list_files\",\"parameters\":{\"properties\":{\"max_depth\":{\"description\":\"Maximum recursion depth (default 6)\",\"type\":\"integer\"},\"path\":{\"description\":\"Directory path relative to workspace (default '.')\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},",
         "{\"description\":\"Read a file (prefer whole-file reads; cached .ikv files mount in milliseconds).\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"end_line\":{\"description\":\"Optional 1-based inclusive end line\",\"type\":\"integer\"},\"path\":{\"description\":\"File path to read\",\"type\":\"string\"},\"start_line\":{\"description\":\"Optional 1-based inclusive start line\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},",
         "{\"description\":\"Run a shell command in the workspace (requires user approval).\",\"name\":\"run_command\",\"parameters\":{\"properties\":{\"command\":{\"description\":\"Shell command to execute\",\"type\":\"string\"}},\"required\":[\"command\"],\"type\":\"object\"},\"type\":\"function\"},",
-        "{\"description\":\"Search files for a literal text pattern.\",\"name\":\"search_files\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"Directory or file path to search (default '.')\",\"type\":\"string\"},\"pattern\":{\"description\":\"Exact substring pattern to find\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"},",
+        "{\"description\":\"Search files for a text pattern (supports '|' alternation like 'foo|bar').\",\"name\":\"search_files\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"Directory or file path to search (default '.')\",\"type\":\"string\"},\"pattern\":{\"description\":\"Substring or '|'-separated alternation pattern to find\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"},\"type\":\"function\"},",
         "{\"description\":\"Create or overwrite a file with the given content.\",\"name\":\"write_file\",\"parameters\":{\"properties\":{\"content\":{\"description\":\"Full file content to write\",\"type\":\"string\"},\"path\":{\"description\":\"Path to the file to write\",\"type\":\"string\"}},\"required\":[\"content\",\"path\"],\"type\":\"object\"},\"type\":\"function\"}",
         "]"
     )
@@ -680,13 +680,22 @@ pub fn exec_search_files(root: &Path, workdir: &Path, pattern: &str) -> Result<S
     if pattern.is_empty() {
         return Err("search_files pattern must be non-empty".to_string());
     }
+    // Support literal substring matching as well as `a|b|c` (and grep-style `a\|b\|c`) alternation.
+    let normalized = pattern.replace(r"\|", "|");
+    let needles: Vec<&str> = normalized
+        .split('|')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if needles.is_empty() {
+        return Err("search_files pattern must be non-empty".to_string());
+    }
     let mut matches = Vec::new();
     let mut truncated = false;
 
     fn search_file(
         p: &Path,
         workdir: &Path,
-        pattern: &str,
+        needles: &[&str],
         matches: &mut Vec<String>,
         truncated: &mut bool,
     ) {
@@ -711,7 +720,7 @@ pub fn exec_search_files(root: &Path, workdir: &Path, pattern: &str) -> Result<S
             .to_string_lossy()
             .replace('\\', "/");
         for (idx, line) in text.lines().enumerate() {
-            if line.contains(pattern) {
+            if needles.iter().any(|n| line.contains(n)) {
                 if matches.len() >= MAX_SEARCH_MATCHES {
                     *truncated = true;
                     return;
@@ -733,7 +742,7 @@ pub fn exec_search_files(root: &Path, workdir: &Path, pattern: &str) -> Result<S
     fn walk(
         dir: &Path,
         workdir: &Path,
-        pattern: &str,
+        needles: &[&str],
         matches: &mut Vec<String>,
         truncated: &mut bool,
     ) {
@@ -761,17 +770,17 @@ pub fn exec_search_files(root: &Path, workdir: &Path, pattern: &str) -> Result<S
                 continue;
             }
             if meta.is_dir() {
-                walk(&p, workdir, pattern, matches, truncated);
+                walk(&p, workdir, needles, matches, truncated);
             } else if meta.is_file() {
-                search_file(&p, workdir, pattern, matches, truncated);
+                search_file(&p, workdir, needles, matches, truncated);
             }
         }
     }
 
     if root.is_file() {
-        search_file(root, workdir, pattern, &mut matches, &mut truncated);
+        search_file(root, workdir, &needles, &mut matches, &mut truncated);
     } else if root.is_dir() {
-        walk(root, workdir, pattern, &mut matches, &mut truncated);
+        walk(root, workdir, &needles, &mut matches, &mut truncated);
     } else {
         return Err(format!("path does not exist: {}", root.display()));
     }

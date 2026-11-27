@@ -328,10 +328,23 @@ impl TranscriptRecorder {
         Some(Self { path, file })
     }
 
+    fn record_thinking_full(&mut self, thinking: &str) {
+        let _ = writeln!(
+            self.file,
+            "\n<details><summary>thinking ({} chars)</summary>\n\n{}\n\n</details>\n",
+            thinking.len(),
+            thinking
+        );
+        let _ = self.file.flush();
+    }
+
     fn record(&mut self, style: &LineStyle, text: &str) {
+        if matches!(style, LineStyle::Thinking) {
+            return;
+        }
         let line = match style {
             LineStyle::User => format!("\n## User\n\n> {text}\n"),
-            LineStyle::Thinking => format!("\n*{text}*\n"),
+            LineStyle::Thinking => unreachable!(),
             LineStyle::Assistant => format!("\n{text}\n"),
             LineStyle::ToolHeader => format!("- `{text}`"),
             LineStyle::ToolBody => format!("  - `{text}`"),
@@ -497,6 +510,14 @@ impl AgentApp {
             changed = true;
             match evt {
                 WorkerEvent::Ready { .. } => {}
+                WorkerEvent::BackendChanged {
+                    max_ctx,
+                    kv_mode_label,
+                } => {
+                    self.kv_mode_label = kv_mode_label;
+                    self.telemetry = TokenTelemetry::new(max_ctx);
+                    self.mounted_files.clear();
+                }
                 WorkerEvent::InitError(e) => {
                     self.push_line(LineStyle::Error, e);
                 }
@@ -575,6 +596,9 @@ impl AgentApp {
                     self.live_text.clear();
 
                     if !thinking.is_empty() {
+                        if let Some(rec) = self.recorder.as_mut() {
+                            rec.record_thinking_full(&thinking);
+                        }
                         let preview = single_line_preview(&thinking, 120);
                         self.push_line(
                             LineStyle::Thinking,
@@ -882,8 +906,13 @@ impl AgentApp {
                 let target = resolved_path.unwrap_or_else(|| workdir.clone());
                 match exec_search_files(&target, &workdir, &pattern) {
                     Ok(out) => {
-                        let count = out.lines().count();
-                        self.push_line(LineStyle::ToolBody, format!("╰─ ✓ {count} lines"));
+                        let summary = if out.starts_with("(no matches") {
+                            "╰─ ✓ 0 matches".to_string()
+                        } else {
+                            let count = out.lines().count();
+                            format!("╰─ ✓ {count} matches")
+                        };
+                        self.push_line(LineStyle::ToolBody, summary);
                         self.batch_results.push(ToolResultItem::Text {
                             tool: "search_files".to_string(),
                             target: format!("{path}:{pattern}"),
@@ -905,7 +934,13 @@ impl AgentApp {
                 start_line,
                 end_line,
             } => {
-                self.push_line(LineStyle::ToolHeader, format!("╭─ read_file · {path}"));
+                let hdr = match (start_line, end_line) {
+                    (Some(s), Some(e)) => format!("╭─ read_file · {path} (lines {s}..={e})"),
+                    (Some(s), None) => format!("╭─ read_file · {path} (from line {s})"),
+                    (None, Some(e)) => format!("╭─ read_file · {path} (lines 1..={e})"),
+                    (None, None) => format!("╭─ read_file · {path}"),
+                };
+                self.push_line(LineStyle::ToolHeader, hdr);
                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
                 let rel_opt = self.policy.rel_to_workdir(&canon);
 
@@ -1159,6 +1194,7 @@ impl AgentApp {
                     "  /pack-now      prioritize & pack all pending/stale workspace files into .shadow-ikv/",
                     "  /strict        toggle --strict-edits-only permission mode",
                     "  /effort <f>    set thinking effort level (0.0 .. 1.0)",
+                    "  /backend       toggle KV backend (Kv256k-Sparse 256K <-> Dense FP16) [also /sparse, /dense]",
                     "  /transcript    show path to auto-saved session transcript markdown",
                     "  /clear         reset conversation context & transcript",
                     "  /quit          exit harness cleanly",
@@ -1167,6 +1203,32 @@ impl AgentApp {
                 ] {
                     self.push_line(LineStyle::System, l);
                 }
+            }
+            "/backend" | "/sparse" | "/dense" => {
+                if self.is_busy() {
+                    self.push_line(
+                        LineStyle::Error,
+                        "wait for current generation/tool to finish (or Ctrl+C) before switching backend",
+                    );
+                    return;
+                }
+                let target = match cmd {
+                    "/sparse" => Some(true),
+                    "/dense" => Some(false),
+                    _ => match arg.to_ascii_lowercase().as_str() {
+                        "sparse" => Some(true),
+                        "dense" => Some(false),
+                        "" => None,
+                        _ => {
+                            self.push_line(
+                                LineStyle::Error,
+                                "usage: /backend [sparse|dense]  (or /sparse, /dense)",
+                            );
+                            return;
+                        }
+                    },
+                };
+                self.worker.send_fg(WorkerCmd::SetBackend(target));
             }
             "/transcript" => {
                 if let Some(rec) = &self.recorder {

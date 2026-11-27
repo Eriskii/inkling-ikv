@@ -211,7 +211,13 @@ impl ShadowStore {
             let ikv_filename = cols[4].to_string();
             let tokens = cols[5].parse::<usize>().unwrap_or(0);
             let disk_bytes = cols[6].parse::<u64>().unwrap_or(0);
-            let status = ShadowState::decode_tsv(cols[7]);
+            let mut status = ShadowState::decode_tsv(cols[7]);
+            // Retry previous ctx-limit pack errors once on startup in case the user launched with a larger `-c`.
+            if let ShadowState::Error(msg) = &status {
+                if msg.contains("> ctx ") {
+                    status = ShadowState::Queued;
+                }
+            }
             self.entries.insert(
                 rel_path.clone(),
                 ShadowEntry {

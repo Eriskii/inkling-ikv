@@ -40,6 +40,7 @@ const IDLE_PACK_CHUNK_TOKS: usize = 256;
 pub struct WorkerConfig {
     pub model: String,
     pub ctx: usize,
+    pub ctx_set: bool,
     pub kv_bits: u32,
     pub effort: f32,
     pub max_new: usize,
@@ -48,6 +49,28 @@ pub struct WorkerConfig {
     pub sparse: bool,
     pub top_k_pages: usize,
     pub system_prompt: String,
+}
+
+/// Resolve `Engine::load` dense KV context ceiling (rounded to 64, strictly within 32-bit offsets).
+/// `Engine::load` allocates KV lazily starting at 64 tokens (`max_ctx` only sizes the 4B/tok `toks` buffer).
+pub fn resolve_engine_ctx(requested_ctx: usize, sparse: bool) -> usize {
+    let raw = if sparse {
+        requested_ctx.clamp(65536, 131072)
+    } else {
+        requested_ctx.clamp(8192, 262016)
+    };
+    (raw / 64).max(128) * 64
+}
+
+/// Resolve `Kv256kPool` context length: honor explicit `-c` when launched with `--sparse`,
+/// and default to at least `262144` when switching `/sparse` live from a smaller Dense default.
+pub fn resolve_sparse_ctx(requested_ctx: usize, ctx_set: bool, started_sparse: bool) -> usize {
+    let raw = if ctx_set && started_sparse {
+        requested_ctx.clamp(16384, 1_048_576)
+    } else {
+        requested_ctx.max(262144)
+    };
+    raw.div_ceil(128) * 128
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +99,8 @@ pub enum WorkerCmd {
     },
     PackNow,
     SetEffort(f32),
+    /// Toggle or explicitly switch KV backend (`Some(true)` = Kv256k-Sparse, `Some(false)` = Dense FP16, `None` = toggle).
+    SetBackend(Option<bool>),
     ClearSession,
     Shutdown,
 }
@@ -99,6 +124,10 @@ pub enum ShadowWorkerStatus {
 pub enum WorkerEvent {
     Ready {
         vocab: usize,
+        max_ctx: usize,
+        kv_mode_label: String,
+    },
+    BackendChanged {
         max_ctx: usize,
         kv_mode_label: String,
     },
@@ -931,6 +960,56 @@ fn fg_generate(
 // Worker Main Loop (Cooperative Foreground Priority 1 + Idle Shadow Priority 2)
 // =============================================================================
 
+fn init_sparse_backend<'a>(
+    eng: &'a Engine,
+    cfg: &WorkerConfig,
+) -> Result<(SparseBackend<'a>, usize, String), String> {
+    if !eng.hgemm {
+        return Err("Kv256k-Sparse requires M5 fp16 tensor path".to_string());
+    }
+    let sparse_ctx = resolve_sparse_ctx(cfg.ctx, cfg.ctx_set, cfg.sparse);
+    let pt = if sparse_ctx > 65536 { 128usize } else { 64usize };
+    let sparse_bits = if cfg.kv_bits == 4 { 4u32 } else { 3u32 };
+    let top_k = cfg.top_k_pages.clamp(1, 128);
+    let n_pages = sparse_ctx.div_ceil(pt) + 8;
+    let hot_pages = n_pages.min(4096);
+    let comp_pb = Kv256kPool::full_comp_page_bytes(pt, sparse_bits);
+    let sum_pb = Kv256kPool::summary_page_bytes_for(true);
+    let est_bytes = hot_pages * comp_pb + n_pages * sum_pb + (384usize << 20);
+    let max_mem_bytes = est_bytes.clamp(1usize << 30, 6usize << 30);
+    let pool_cfg = Kv256kConfig {
+        max_active_batch: 1,
+        max_ctx: sparse_ctx,
+        page_toks: pt,
+        kv_bits: sparse_bits,
+        top_k_pages: top_k,
+        use_centroids: true,
+        use_wht2_sketch: true,
+        use_tiered_swa: true,
+        swa_inner_fp16: false,
+        use_dc_mean: true,
+        duo: DuoHeadConfig::all_retrieval(),
+        max_mem_bytes,
+        sum_pool_pages: n_pages,
+        hot_full_pages: hot_pages,
+        chunk_cap: 0,
+    };
+    let pool = Kv256kPool::try_new(eng, pool_cfg)?;
+    let bits_tag = if sparse_bits == 4 { "KV4" } else { "K3V2" };
+    let lbl = format!(
+        "SPARSE {} ({bits_tag}·TopK={top_k})",
+        fmt_tok_compact(sparse_ctx)
+    );
+    Ok((
+        SparseBackend {
+            pool,
+            sess: Kv256kSession::new(0),
+        },
+        sparse_ctx,
+        lbl,
+    ))
+}
+
 fn run_worker_thread(
     cfg: WorkerConfig,
     shadow: Arc<Mutex<ShadowStore>>,
@@ -947,58 +1026,14 @@ fn run_worker_thread(
         return;
     }
 
-    let eng_ctx = if cfg.sparse {
-        cfg.ctx.clamp(8192, 65536)
-    } else {
-        cfg.ctx
-    };
+    let eng_ctx = resolve_engine_ctx(cfg.ctx, cfg.sparse);
     let eng = Engine::load(&cfg.model, eng_ctx);
     let tk = Tokenizer::load(&eng.g);
     let kv_format = kv_bits_to_format(cfg.kv_bits);
 
-    let (mut sparse, active_max_ctx, kv_mode_label) = if cfg.sparse && eng.hgemm {
-        let pt = if cfg.ctx > 65536 { 128usize } else { 64usize };
-        let sparse_bits = if cfg.kv_bits == 4 { 4u32 } else { 3u32 };
-        let top_k = cfg.top_k_pages.clamp(1, 128);
-        let n_pages = cfg.ctx.div_ceil(pt) + 8;
-        let hot_pages = n_pages.min(4096);
-        let comp_pb = Kv256kPool::full_comp_page_bytes(pt, sparse_bits);
-        let sum_pb = Kv256kPool::summary_page_bytes_for(true);
-        let est_bytes = hot_pages * comp_pb + n_pages * sum_pb + (384usize << 20);
-        let max_mem_bytes = est_bytes.clamp(1usize << 30, 6usize << 30);
-        let pool_cfg = Kv256kConfig {
-            max_active_batch: 1,
-            max_ctx: cfg.ctx,
-            page_toks: pt,
-            kv_bits: sparse_bits,
-            top_k_pages: top_k,
-            use_centroids: true,
-            use_wht2_sketch: true,
-            use_tiered_swa: true,
-            swa_inner_fp16: false,
-            use_dc_mean: true,
-            duo: DuoHeadConfig::all_retrieval(),
-            max_mem_bytes,
-            sum_pool_pages: n_pages,
-            hot_full_pages: hot_pages,
-            chunk_cap: 0,
-        };
-        match Kv256kPool::try_new(&eng, pool_cfg) {
-            Ok(pool) => {
-                let bits_tag = if sparse_bits == 4 { "KV4" } else { "K3V2" };
-                let lbl = format!(
-                    "SPARSE {} ({bits_tag}·TopK={top_k})",
-                    fmt_tok_compact(cfg.ctx)
-                );
-                (
-                    Some(SparseBackend {
-                        pool,
-                        sess: Kv256kSession::new(0),
-                    }),
-                    cfg.ctx,
-                    lbl,
-                )
-            }
+    let (mut sparse, active_max_ctx, kv_mode_label) = if cfg.sparse {
+        match init_sparse_backend(&eng, &cfg) {
+            Ok((sb, ctx, lbl)) => (Some(sb), ctx, lbl),
             Err(e) => {
                 eprintln!("[harness] Kv256k-Sparse init failed ({e}); falling back to Dense FP16");
                 (
@@ -1097,6 +1132,57 @@ fn run_worker_thread(
                         "thinking effort set to {}",
                         format_effort(fg.effort)
                     )));
+                }
+                WorkerCmd::SetBackend(want_sparse_opt) => {
+                    let want_sparse = want_sparse_opt.unwrap_or(sparse.is_none());
+                    if want_sparse == sparse.is_some() {
+                        let cur = if sparse.is_some() {
+                            "Kv256k-Sparse"
+                        } else {
+                            "Dense FP16"
+                        };
+                        let _ = evt_tx.send(WorkerEvent::Info(format!(
+                            "already using {cur} KV backend"
+                        )));
+                    } else if want_sparse {
+                        fg.clear(&eng);
+                        eng.shrink_kv();
+                        match init_sparse_backend(&eng, &cfg) {
+                            Ok((sb, new_ctx, lbl)) => {
+                                sparse = Some(sb);
+                                fg.telemetry = TokenTelemetry::new(new_ctx);
+                                let _ = evt_tx.send(WorkerEvent::BackendChanged {
+                                    max_ctx: new_ctx,
+                                    kv_mode_label: lbl.clone(),
+                                });
+                                let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
+                                let _ = evt_tx.send(WorkerEvent::Info(format!(
+                                    "switched KV backend -> {lbl} (session context reset)"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(WorkerEvent::Error(format!(
+                                    "failed to enable Kv256k-Sparse: {e}"
+                                )));
+                            }
+                        }
+                    } else {
+                        if let Some(mut sb) = sparse.take() {
+                            sb.pool.reset_session(&mut sb.sess);
+                        }
+                        fg.clear(&eng);
+                        let new_ctx = eng.max_ctx;
+                        let lbl = format!("DENSE {}", fmt_tok_compact(new_ctx));
+                        fg.telemetry = TokenTelemetry::new(new_ctx);
+                        let _ = evt_tx.send(WorkerEvent::BackendChanged {
+                            max_ctx: new_ctx,
+                            kv_mode_label: lbl.clone(),
+                        });
+                        let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
+                        let _ = evt_tx.send(WorkerEvent::Info(format!(
+                            "switched KV backend -> {lbl} (Kv256k pool freed; session context reset)"
+                        )));
+                    }
                 }
                 WorkerCmd::ClearSession => {
                     if let Some(sb) = sparse.as_mut() {
