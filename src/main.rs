@@ -1,4 +1,5 @@
 mod ikv;
+mod task_bench;
 
 use inkling::engine::Engine;
 use inkling::tokenizer::Tokenizer;
@@ -13,12 +14,14 @@ usage:
   inkling-ikv read --ikv <a.ikv,b.ikv,...> -p <question> [--system TEXT] [--seam 0] [-n 512] [--temp 0] [-m MODEL] [-c CTX]
   inkling-ikv inspect <file.ikv> [more.ikv...]
   inkling-ikv check [-n 32] [-m MODEL] [-c 8192]
+  inkling-ikv task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
 
 commands:
   pack        pre-compile a file or directory into a 4 KiB-aligned .ikv KV cartridge
   read        mount & stitch one or more .ikv cartridges and answer a question immediately
   inspect     inspect .ikv header metadata, sections & compression stats (< 1 ms, no model needed)
   check       run GPU roundtrip parity & 3-file multi-cartridge stitching verification
+  task-bench  run the 25-task long-context graded benchmark (FP16 Raw vs IKV-K3V2 vs Kv256k-Sparse)
 
 options:
   -i, --in PATH          input file or directory (pack), or .ikv path (inspect)
@@ -29,11 +32,15 @@ options:
   -f, --file PATH        read prompt text from a file (read)
   --system TEXT          optional system prompt prefilled before mounted cartridges (read)
   --seam N               boundary tokens recomputed per file seam (default 0)
-  -n N                   max new tokens (read: default 512; check: default 32)
+  -n N                   max new tokens (read: 512; check: 32; task-bench: 256)
   --temp T               sampling temperature (read: default 0 = greedy)
   --greedy               same as --temp 0
+  --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%)
+  --effort F             thinking effort level for task-bench (default 0.0 = direct answer)
+  --json PATH            JSON report path for task-bench (default /tmp/inkling_task_bench_results.json)
+  --with-kv4             also evaluate WHT-KV4 .ikv mode in task-bench
   -m, --model PATH       GGUF model file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -c, --ctx N            context length (default 16384; check default 8192)
+  -c, --ctx N            context length (default 16384; check: 8192; task-bench: 36864)
   -h, --help             show this help message
   -V, --version          print version";
 
@@ -52,6 +59,10 @@ struct Opts {
     n: usize,
     n_set: bool,
     temp: f32,
+    top_k: usize,
+    effort: f32,
+    json_out: String,
+    with_kv4: bool,
     positional: Vec<String>,
 }
 
@@ -83,6 +94,10 @@ fn parse() -> (String, Opts) {
         n: 512,
         n_set: false,
         temp: 0.0,
+        top_k: 0,
+        effort: 0.0,
+        json_out: "/tmp/inkling_task_bench_results.json".to_string(),
+        with_kv4: false,
         positional: Vec::new(),
     };
 
@@ -160,6 +175,20 @@ fn parse() -> (String, Opts) {
                 });
             }
             "--greedy" => o.temp = 0.0,
+            "--top-k" => {
+                o.top_k = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid integer for --top-k");
+                    std::process::exit(2);
+                });
+            }
+            "--effort" => {
+                o.effort = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid float for --effort");
+                    std::process::exit(2);
+                });
+            }
+            "--json" => o.json_out = val(&a),
+            "--with-kv4" => o.with_kv4 = true,
             s if s.starts_with('-') => {
                 eprintln!("error: unknown option {s}\n\n{USAGE}");
                 std::process::exit(2);
@@ -220,6 +249,20 @@ fn main() {
             let eng = Engine::load(&o.model, ctx);
             let tk = Tokenizer::load(&eng.g);
             ikv::run_kv_pack_check(&eng, &tk, steps);
+        }
+        "task-bench" => {
+            let ctx = if o.ctx_set { o.ctx } else { 36864 };
+            let max_new = if o.n_set { o.n } else { 256 };
+            let eng = Engine::load(&o.model, ctx);
+            let tk = Tokenizer::load(&eng.g);
+            let tb_opts = task_bench::TaskBenchOpts {
+                max_new,
+                top_k_pages: o.top_k,
+                effort: o.effort,
+                json_out: o.json_out,
+                with_kv4: o.with_kv4,
+            };
+            task_bench::run_task_bench(&eng, &tk, &tb_opts);
         }
         "inspect" => {
             let mut targets = o.positional;

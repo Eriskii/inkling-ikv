@@ -165,7 +165,7 @@ fn f32_to_f16(v: f32) -> u16 {
 }
 
 #[inline]
-fn fnv1a_bytes(data: &[u8]) -> u64 {
+pub(crate) fn fnv1a_bytes(data: &[u8]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     for &b in data {
         h ^= b as u64;
@@ -1475,7 +1475,7 @@ fn collect_input_document(input_path: &str) -> Result<(String, String, usize, us
 // Prefill & Streaming `.ikv` Cartridge Compiler
 // =============================================================================
 
-fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
+pub(crate) fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
     if toks.is_empty() {
         return;
     }
@@ -1493,19 +1493,19 @@ fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
     }
 }
 
-struct PackMetrics {
-    n_tokens: usize,
+pub(crate) struct PackMetrics {
+    pub(crate) n_tokens: usize,
     #[allow(dead_code)]
-    kv_format: u32,
-    prefill_ms: f64,
-    pack_write_ms: f64,
-    raw_fp16_bytes: u64,
-    ikv_file_bytes: u64,
-    full_bytes: u64,
-    swa_bytes: u64,
-    sketch_bytes: u64,
-    cs_bytes: u64,
-    content_hash: u64,
+    pub(crate) kv_format: u32,
+    pub(crate) prefill_ms: f64,
+    pub(crate) pack_write_ms: f64,
+    pub(crate) raw_fp16_bytes: u64,
+    pub(crate) ikv_file_bytes: u64,
+    pub(crate) full_bytes: u64,
+    pub(crate) swa_bytes: u64,
+    pub(crate) sketch_bytes: u64,
+    pub(crate) cs_bytes: u64,
+    pub(crate) content_hash: u64,
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1526,7 +1526,7 @@ fn write_pad_to_4k<W: Write>(w: &mut W, cur: &mut u64) -> Result<(), String> {
 /// which is stripped on write), computes per-head DC key means, streams Full pages + PageSketches +
 /// SWA tail + CS tail directly to `out_path` atomically.
 #[allow(clippy::too_many_arguments)]
-fn pack_tokens_to_ikv(
+pub(crate) fn pack_tokens_to_ikv(
     eng: &Engine,
     tk: &Tokenizer,
     file_toks: &[u32],
@@ -2209,18 +2209,18 @@ fn pack_tokens_to_ikv(
 // Multi-File `.ikv` Stitching Engine
 // =============================================================================
 
-struct StitchTiming {
-    mounted_tokens: usize,
-    mount_decode_ms: f64,
-    seam_ms: f64,
-    disk_bytes_read: u64,
-    swa_files_skipped: usize,
-    end_pos: usize,
+pub(crate) struct StitchTiming {
+    pub(crate) mounted_tokens: usize,
+    pub(crate) mount_decode_ms: f64,
+    pub(crate) seam_ms: f64,
+    pub(crate) disk_bytes_read: u64,
+    pub(crate) swa_files_skipped: usize,
+    pub(crate) end_pos: usize,
 }
 
 /// Mount & stitch `cartridges` sequentially starting at global position `start_pos` in `eng`.
 /// Assumes `eng.reserve(final_total_ctx, false)` has ALREADY been called so `swa_cap` never resizes mid-stitch!
-fn stitch_mounted_ikvs(
+pub(crate) fn stitch_mounted_ikvs(
     eng: &Engine,
     cartridges: &[MountedIkv],
     start_pos: usize,
@@ -2692,15 +2692,15 @@ pub fn run_kv_read(
 // Public Entry Point 3: `run_kv_pack_check` (Rigorous Empirical Verification)
 // =============================================================================
 
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     paths: Vec<String>,
 }
 
 impl TempFileGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { paths: Vec::new() }
     }
-    fn track(&mut self, path: String) -> String {
+    pub(crate) fn track(&mut self, path: String) -> String {
         self.paths.push(path.clone());
         path
     }
