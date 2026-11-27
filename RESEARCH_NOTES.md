@@ -119,7 +119,8 @@ Tested live on M5 Pro (48 GiB) with `32` unique real 4K source chunks (`131K` un
   - **`cent=ON` (full 1M softmax): `2/3` EXACT VERBATIM** at **`17.2 tok/s`**.
 - **`10,486,528` tokens (`10M`, `81,918` far pages, `0.078%` active, `5.21 GiB` RAM vs `320 GiB` FP16 = `61×` smaller):**
   - Ran live at **`5.0 tok/s`** (`cent=ON`) / **`7.8–8.1 tok/s`** (`cent=OFF`).
-  - `WHT-2bit-sketch` ranked the single needle **`#1 / 81,918` (top `0.0012%` of 10M tokens!)** at **all three depths (`9.44M`, `5.24M`, `1.05M` back)** and recovered **`CRANE-749`** (vs `7491`), **`RIVER-382`** (vs `3826`), and **`DENVER-44`** verbatim from 5.24M–9.44M tokens away — missing exact-match (`0/3`) by 1–2 characters only as 6–7 of 8 KV heads got crowded out by 80×-tiled distractors + 10M `tau` extrapolation.
+  - `WHT-2bit-sketch` ranked the single needle **`#1 / 81,918` (top `0.0012%` of 10M tokens!)** at **all three depths (`9.44M`, `5.24M`, `1.05M` back)** and recovered **`CRANE-749`** (vs `7491`), **`RIVER-382`** (vs `3826`), and **`DENVER-44`** verbatim from 5.24M–9.44M tokens away — missing exact-match (`0/3`) by 1–2 characters only as 6–7 of 8 KV heads got crowded out by 80×-tiled distractors in Top-64.
+  - **Temperature (`tau`) ablation at 10M:** Clamping Inkling's `log(pos)` temperature down to `tau(256K)` or `tau(9K)` (both Direct and CoT `0.1`) *degraded* retrieval vs. native uncapped `tau(10.48M)` — proving Inkling's built-in log-scaled attention temperature actively helps even at 10.48M tokens.
 
 ---
 
