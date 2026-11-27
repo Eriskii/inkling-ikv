@@ -320,6 +320,9 @@ impl FgKvBackup {
 struct FgState {
     pos: usize,
     pending: Option<u32>,
+    /// True if the previous assistant turn stopped early (Ctrl+C or max_new) without emitting EOS,
+    /// so we should emit `<|end_message|>` before opening the next user/system turn.
+    needs_close_model: bool,
     initialized: bool,
     effort: f32,
     telemetry: TokenTelemetry,
@@ -331,6 +334,7 @@ impl FgState {
         Self {
             pos: 0,
             pending: None,
+            needs_close_model: false,
             initialized: false,
             effort,
             telemetry: TokenTelemetry::new(max_ctx),
@@ -348,6 +352,7 @@ impl FgState {
         self.backup = None;
         self.pos = 0;
         self.pending = None;
+        self.needs_close_model = false;
         self.initialized = false;
         self.telemetry.clear();
         eng.reset();
@@ -397,22 +402,27 @@ fn fg_prefill(
         ));
     }
     eng.reserve(end + 64, true);
-    eng.ensure_batch(all.len().min(eng.chunk));
     eng.set_tokens(fg.pos, &all);
 
-    let mut p0 = fg.pos;
-    let mut last = None;
-    while p0 < end {
-        let t = (end - p0).min(eng.chunk);
-        let cb = eng.gpu.cmd();
-        let at_end = p0 + t == end;
-        eng.encode_prefill(&cb, p0, t, logits_end && at_end, logits_end && at_end);
-        cb.commit();
-        last = Some(cb);
-        p0 += t;
-    }
-    if let Some(cb) = last {
-        cb.waitUntilCompleted();
+    if all.len() == 1 {
+        // Single-token advance: decode step avoids batch-arena allocation & runs fast matvec kernels.
+        eng.step(fg.pos, logits_end, logits_end).waitUntilCompleted();
+    } else {
+        eng.ensure_batch(all.len().min(eng.chunk));
+        let mut p0 = fg.pos;
+        let mut last = None;
+        while p0 < end {
+            let t = (end - p0).min(eng.chunk);
+            let cb = eng.gpu.cmd();
+            let at_end = p0 + t == end;
+            eng.encode_prefill(&cb, p0, t, logits_end && at_end, logits_end && at_end);
+            cb.commit();
+            last = Some(cb);
+            p0 += t;
+        }
+        if let Some(cb) = last {
+            cb.waitUntilCompleted();
+        }
     }
     fg.pos = end;
     let new_non_pending = all.len().saturating_sub(pending_added);
@@ -667,6 +677,7 @@ fn fg_generate(
         fg.pending = Some(tok);
     }
 
+    fg.needs_close_model = tok != eos;
     fg.telemetry.generated_tok += n;
     let gen_secs = t0.elapsed().as_secs_f64().max(1e-9);
     let gen_tps = n as f64 / gen_secs;
@@ -765,7 +776,12 @@ fn run_worker_thread(
                         let msg = format!(
                             "<|message_system|><|content_text|>Thinking effort level: {eff_s}<|end_message|>"
                         );
-                        let toks = tk.encode(&msg, true);
+                        let mut toks = Vec::new();
+                        if fg.needs_close_model {
+                            toks.push(tk.eos);
+                            fg.needs_close_model = false;
+                        }
+                        toks.extend(tk.encode(&msg, true));
                         if let Err(e) = fg_prefill(&eng, &mut fg, &toks, true, false) {
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         } else {
@@ -811,12 +827,17 @@ fn run_worker_thread(
                             if let Err(e) = ensure_system_initialized(&eng, &tk, &cfg, &mut fg) {
                                 let _ = evt_tx.send(WorkerEvent::Error(e));
                             } else {
-                                let open = tk.encode(
+                                let mut open = Vec::new();
+                                if fg.needs_close_model {
+                                    open.push(tk.eos);
+                                    fg.needs_close_model = false;
+                                }
+                                open.extend(tk.encode(
                                     &format!(
                                         "<|message_user|><|content_text|>Mounted reference file `{rel_path}`:\n"
                                     ),
                                     true,
-                                );
+                                ));
                                 let close = tk.encode("\n<|end_message|>", true);
                                 if let Err(e) = fg_prefill(&eng, &mut fg, &open, false, false) {
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
@@ -855,7 +876,12 @@ fn run_worker_thread(
                         continue;
                     }
                     let u_str = format!("<|message_user|><|content_text|>{text}<|end_message|>");
-                    let u_toks = tk.encode(&u_str, true);
+                    let mut u_toks = Vec::new();
+                    if fg.needs_close_model {
+                        u_toks.push(tk.eos);
+                        fg.needs_close_model = false;
+                    }
+                    u_toks.extend(tk.encode(&u_str, true));
                     match fg_prefill(&eng, &mut fg, &u_toks, false, true) {
                         Ok(Some(first)) => {
                             let ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;
@@ -885,11 +911,15 @@ fn run_worker_thread(
                         let _ = evt_tx.send(WorkerEvent::Error(e));
                         continue;
                     }
-                    let open_user = tk.encode("<|message_user|><|content_text|>", true);
-                    if let Err(e) = fg_prefill(&eng, &mut fg, &open_user, false, false) {
-                        let _ = evt_tx.send(WorkerEvent::Error(e));
-                        continue;
+
+                    // Coalesce contiguous text tokens into one prefill pass (only splitting around
+                    // live `.ikv` stitches) — avoids 3x weight reads per tool turn!
+                    let mut pending_toks: Vec<u32> = Vec::new();
+                    if fg.needs_close_model {
+                        pending_toks.push(tk.eos);
+                        fg.needs_close_model = false;
                     }
+                    pending_toks.extend(tk.encode("<|message_user|><|content_text|>", true));
 
                     let mut failed = false;
                     for item in items {
@@ -898,27 +928,26 @@ fn run_worker_thread(
                                 let chunk = format!(
                                     "<tool_result tool=\"{tool}\" target=\"{target}\">\n{body}\n</tool_result>\n"
                                 );
-                                let toks = tk.encode(&chunk, false);
-                                if let Err(e) = fg_prefill(&eng, &mut fg, &toks, false, false) {
-                                    let _ = evt_tx.send(WorkerEvent::Error(e));
-                                    failed = true;
-                                    break;
-                                }
+                                pending_toks.extend(tk.encode(&chunk, false));
                             }
                             ToolResultItem::MountIkv {
                                 tool,
                                 rel_path,
                                 ikv_path,
                             } => {
-                                let head = tk.encode(
+                                pending_toks.extend(tk.encode(
                                     &format!("<tool_result tool=\"{tool}\" path=\"{rel_path}\">\n"),
                                     false,
-                                );
-                                if let Err(e) = fg_prefill(&eng, &mut fg, &head, false, false) {
+                                ));
+                                if let Err(e) =
+                                    fg_prefill(&eng, &mut fg, &pending_toks, false, false)
+                                {
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                     failed = true;
                                     break;
                                 }
+                                pending_toks.clear();
+
                                 match fg_stitch_ikv(&eng, &mut fg, &ikv_path) {
                                     Ok((toks, ms, bytes)) => {
                                         let _ = evt_tx.send(WorkerEvent::IkvMounted {
@@ -931,16 +960,10 @@ fn run_worker_thread(
                                     }
                                     Err(e) => {
                                         let fallback = format!("(mount error: {e})");
-                                        let fb_toks = tk.encode(&fallback, false);
-                                        let _ = fg_prefill(&eng, &mut fg, &fb_toks, false, false);
+                                        pending_toks.extend(tk.encode(&fallback, false));
                                     }
                                 }
-                                let tail = tk.encode("\n</tool_result>\n", false);
-                                if let Err(e) = fg_prefill(&eng, &mut fg, &tail, false, false) {
-                                    let _ = evt_tx.send(WorkerEvent::Error(e));
-                                    failed = true;
-                                    break;
-                                }
+                                pending_toks.extend(tk.encode("\n</tool_result>\n", false));
                             }
                         }
                     }
@@ -948,8 +971,8 @@ fn run_worker_thread(
                         continue;
                     }
 
-                    let close_user = tk.encode("<|end_message|>", true);
-                    match fg_prefill(&eng, &mut fg, &close_user, false, true) {
+                    pending_toks.extend(tk.encode("<|end_message|>", true));
+                    match fg_prefill(&eng, &mut fg, &pending_toks, false, true) {
                         Ok(Some(first)) => {
                             let ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;
                             let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));

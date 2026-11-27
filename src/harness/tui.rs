@@ -764,8 +764,12 @@ impl AgentApp {
                 let target = resolved_path.unwrap_or_else(|| workdir.clone());
                 match exec_list_files(&target, &workdir, max_depth) {
                     Ok(out) => {
-                        let count = out.lines().count();
-                        self.push_line(LineStyle::ToolBody, format!("╰─ ✓ {count} entries"));
+                        let summary = if out.trim() == "(empty directory)" {
+                            "╰─ ✓ (empty)".to_string()
+                        } else {
+                            format!("╰─ ✓ {} entries", out.lines().count())
+                        };
+                        self.push_line(LineStyle::ToolBody, summary);
                         self.batch_results.push(ToolResultItem::Text {
                             tool: "list_files".to_string(),
                             target: path,
