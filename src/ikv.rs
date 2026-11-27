@@ -30,7 +30,7 @@ use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -554,13 +554,35 @@ fn kl_div(gt: &[f32], cand: &[f32]) -> f64 {
 }
 
 #[inline]
-fn kv_fmt_name(kv_format: u32) -> &'static str {
+pub(crate) fn kv_fmt_name(kv_format: u32) -> &'static str {
     match kv_format {
         KV_FMT_FP16 => "FP16",
         KV_FMT_WHT_KV4 => "WHT_KV4",
         KV_FMT_WHT_K3V2 => "WHT_K3V2",
         _ => "UNKNOWN",
     }
+}
+
+#[inline]
+pub(crate) fn kv_bits_to_format(kv_bits: u32) -> u32 {
+    match kv_bits {
+        16 => KV_FMT_FP16,
+        4 => KV_FMT_WHT_KV4,
+        3 | 2 | 0 => KV_FMT_WHT_K3V2,
+        _ => KV_FMT_WHT_K3V2,
+    }
+}
+
+/// Canonical `// === FILE: <rel_path> ===\n...` document framing shared between `pack` and shadow `.ikv`.
+pub(crate) fn format_file_document(rel_path: &str, text: &str) -> String {
+    let mut doc = String::with_capacity(text.len() + rel_path.len() + 32);
+    doc.push_str(&format!("// === FILE: {rel_path} ===\n"));
+    doc.push_str(text);
+    if !doc.ends_with('\n') {
+        doc.push('\n');
+    }
+    doc.push('\n');
+    doc
 }
 
 /// Byte size of one `(K, V)` 128-dim pair in Full-attention pages.
@@ -1522,6 +1544,11 @@ fn write_pad_to_4k<W: Write>(w: &mut W, cur: &mut u64) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) enum PackOutcome {
+    Done(PackMetrics),
+    Preempted,
+}
+
 /// Core streaming cartridge packer: prefills `file_toks` (optionally prefixed with `CANONICAL_SINK_PREFIX`
 /// which is stripped on write), computes per-head DC key means, streams Full pages + PageSketches +
 /// SWA tail + CS tail directly to `out_path` atomically.
@@ -1536,6 +1563,46 @@ pub(crate) fn pack_tokens_to_ikv(
     kv_format: u32,
     prefix_conditioned: bool,
 ) -> Result<PackMetrics, String> {
+    static NEVER_PREEMPT: AtomicBool = AtomicBool::new(false);
+    match pack_tokens_to_ikv_preemptible(
+        eng,
+        tk,
+        file_toks,
+        source_name,
+        content_hash,
+        out_path,
+        kv_format,
+        prefix_conditioned,
+        eng.chunk.min(4096),
+        &NEVER_PREEMPT,
+        |_, _| {},
+    )? {
+        PackOutcome::Done(m) => Ok(m),
+        PackOutcome::Preempted => Err("unexpected preemption in non-preemptible pack".into()),
+    }
+}
+
+/// Cooperative preemptible cartridge packer used by the idle-time background shadow compiler.
+/// Prefills in `chunk_toks` chunks (e.g. 256 tokens), checking `should_preempt` before every GPU
+/// chunk and every disk streaming batch. If preempted mid-file, cleanly deletes any partial temp
+/// file, releases batch scratch, restores `eng.tail`, and returns `Ok(PackOutcome::Preempted)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_tokens_to_ikv_preemptible(
+    eng: &Engine,
+    tk: &Tokenizer,
+    file_toks: &[u32],
+    source_name: &str,
+    content_hash: u64,
+    out_path: &str,
+    kv_format: u32,
+    prefix_conditioned: bool,
+    chunk_toks: usize,
+    should_preempt: &AtomicBool,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<PackOutcome, String> {
+    if should_preempt.load(Ordering::Acquire) {
+        return Ok(PackOutcome::Preempted);
+    }
     if eng.kv8 || eng.tier_on() {
         return Err("kv-pack requires exact FP16 in-memory KV cache (disable --kv8 and --kv-disk)".into());
     }
@@ -1564,21 +1631,58 @@ pub(crate) fn pack_tokens_to_ikv(
         ));
     }
 
-    // 1. Streaming prefill (chunks <= 4096) with tail-trim disabled so final layer KV & CS are 100% exact
+    // 1. Streaming prefill in `eff_chunk`-token chunks with tail-trim disabled so final KV & CS are exact.
+    let eff_chunk = chunk_toks.min(eng.chunk).clamp(32, 4096);
     let prev_tail = eng.tail.get();
     eng.tail.set(false);
     eng.reset();
     eng.reserve(total_len, false);
+    eng.ensure_batch(total_len.min(eff_chunk));
 
     let t_pf = Instant::now();
     if !prefix_toks.is_empty() {
-        prefill_chunks(eng, &prefix_toks, 0, false);
+        eng.set_tokens(0, &prefix_toks);
+        let mut off = 0usize;
+        while off < prefix_toks.len() {
+            if should_preempt.load(Ordering::Acquire) {
+                eng.release_batch();
+                eng.tail.set(prev_tail);
+                return Ok(PackOutcome::Preempted);
+            }
+            let t = (prefix_toks.len() - off).min(eff_chunk);
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill(&cb, off, t, false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            off += t;
+        }
     }
-    prefill_chunks(eng, file_toks, p_len, false);
+
+    eng.set_tokens(p_len, file_toks);
+    on_progress(0, n_toks);
+    let mut off = 0usize;
+    while off < n_toks {
+        if should_preempt.load(Ordering::Acquire) {
+            eng.release_batch();
+            eng.tail.set(prev_tail);
+            return Ok(PackOutcome::Preempted);
+        }
+        let t = (n_toks - off).min(eff_chunk);
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill(&cb, p_len + off, t, false, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        off += t;
+        on_progress(off, n_toks);
+    }
     let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
     // Immediately release batch prefill scratch arena so RAM stays minimal during compression!
     eng.release_batch();
     eng.tail.set(prev_tail);
+
+    if should_preempt.load(Ordering::Acquire) {
+        return Ok(PackOutcome::Preempted);
+    }
 
     let t_pack = Instant::now();
     let lut = h2f_lut();
@@ -1810,6 +1914,9 @@ pub(crate) fn pack_tokens_to_ikv(
 
             let mut p_cur = 0usize;
             while p_cur < n_pages {
+                if should_preempt.load(Ordering::Acquire) {
+                    return Err("__IKV_PREEMPTED__".to_string());
+                }
                 let n_p = (n_pages - p_cur).min(batch_pages);
                 let out_slice = &mut page_buf[..n_p * page_b];
                 out_slice.fill(0);
@@ -2173,6 +2280,10 @@ pub(crate) fn pack_tokens_to_ikv(
 
     let ikv_file_bytes = match write_res {
         Ok(sz) => {
+            if should_preempt.load(Ordering::Acquire) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Ok(PackOutcome::Preempted);
+            }
             std::fs::rename(&tmp_path, out_path)
                 .map_err(|e| {
                     let _ = std::fs::remove_file(&tmp_path);
@@ -2182,6 +2293,9 @@ pub(crate) fn pack_tokens_to_ikv(
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);
+            if e == "__IKV_PREEMPTED__" {
+                return Ok(PackOutcome::Preempted);
+            }
             return Err(e);
         }
     };
@@ -2190,7 +2304,7 @@ pub(crate) fn pack_tokens_to_ikv(
     let raw_fp16_bytes = (IKV_N_FULL * n_toks + IKV_N_SWA * swa_tail_len) as u64 * 4096
         + (N_SLOT * NCH * 3 * 4) as u64;
 
-    Ok(PackMetrics {
+    Ok(PackOutcome::Done(PackMetrics {
         n_tokens: n_toks,
         kv_format,
         prefill_ms,
@@ -2202,7 +2316,7 @@ pub(crate) fn pack_tokens_to_ikv(
         sketch_bytes: page_sketch_len,
         cs_bytes: cs_tail_len,
         content_hash,
-    })
+    }))
 }
 
 // =============================================================================

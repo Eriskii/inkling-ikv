@@ -1,3 +1,4 @@
+mod harness;
 mod ikv;
 mod task_bench;
 
@@ -15,6 +16,8 @@ usage:
   inkling-ikv inspect <file.ikv> [more.ikv...]
   inkling-ikv check [-n 32] [-m MODEL] [-c 8192]
   inkling-ikv task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
+  inkling-ikv tui [--dir PATH] [--shadow PATH] [--kv-bits 3|4|16] [--effort 0.1] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 32768] [-n 1024]
+  inkling-ikv harness [same options as tui]
 
 commands:
   pack        pre-compile a file or directory into a 4 KiB-aligned .ikv KV cartridge
@@ -22,25 +25,32 @@ commands:
   inspect     inspect .ikv header metadata, sections & compression stats (< 1 ms, no model needed)
   check       run GPU roundtrip parity & 3-file multi-cartridge stitching verification
   task-bench  run the 25-task long-context graded benchmark (FP16 Raw vs IKV-K3V2 vs Kv256k-Sparse)
+  tui         launch interactive coding-agent TUI harness with live .shadow-ikv/ idle compiler
+  harness     alias for `tui`
 
 options:
   -i, --in PATH          input file or directory (pack), or .ikv path (inspect)
   -o, --out PATH         output .ikv cartridge path (pack)
+  --dir PATH             workspace root directory for tui/harness (default: .)
+  --shadow PATH          shadow .ikv directory for tui/harness (default: <dir>/.shadow-ikv)
+  --strict-edits-only    prompt for read_file/list_files/search_files too (tui/harness)
+  --no-shadow            disable idle background .shadow-ikv/ compilation (tui/harness)
+  --plain                use line-based non-TUI REPL fallback (tui/harness)
   --kv-bits 3|4|16       KV codec: 3 = WHT_K3V2 (default, 6.1x), 4 = WHT_KV4 (3.9x), 16 = exact FP16
   --ikv PATH[,PATH...]   comma-separated (or repeatable) .ikv cartridges to mount & stitch (read)
   -p, --prompt TEXT      question / prompt suffix (read)
   -f, --file PATH        read prompt text from a file (read)
   --system TEXT          optional system prompt prefilled before mounted cartridges (read)
   --seam N               boundary tokens recomputed per file seam (default 0)
-  -n N                   max new tokens (read: 512; check: 32; task-bench: 256)
-  --temp T               sampling temperature (read: default 0 = greedy)
+  -n N                   max new tokens (read: 512; check: 32; task-bench: 256; tui: 1024)
+  --temp T               sampling temperature (read/tui: default 0 = greedy)
   --greedy               same as --temp 0
   --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%)
-  --effort F             thinking effort level for task-bench (default 0.0 = direct answer)
+  --effort F             thinking effort level (task-bench: 0.0; tui/harness: 0.1)
   --json PATH            JSON report path for task-bench (default /tmp/inkling_task_bench_results.json)
   --with-kv4             also evaluate WHT-KV4 .ikv mode in task-bench
   -m, --model PATH       GGUF model file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -c, --ctx N            context length (default 16384; check: 8192; task-bench: 36864)
+  -c, --ctx N            context length (default 16384; check: 8192; tui: 32768; task-bench: 36864)
   -h, --help             show this help message
   -V, --version          print version";
 
@@ -61,8 +71,14 @@ struct Opts {
     temp: f32,
     top_k: usize,
     effort: f32,
+    effort_set: bool,
     json_out: String,
     with_kv4: bool,
+    dir: String,
+    shadow_dir: Option<String>,
+    strict_edits_only: bool,
+    no_shadow: bool,
+    plain: bool,
     positional: Vec<String>,
 }
 
@@ -96,8 +112,14 @@ fn parse() -> (String, Opts) {
         temp: 0.0,
         top_k: 0,
         effort: 0.0,
+        effort_set: false,
         json_out: "/tmp/inkling_task_bench_results.json".to_string(),
         with_kv4: false,
+        dir: ".".to_string(),
+        shadow_dir: None,
+        strict_edits_only: false,
+        no_shadow: false,
+        plain: false,
         positional: Vec::new(),
     };
 
@@ -186,9 +208,15 @@ fn parse() -> (String, Opts) {
                     eprintln!("error: invalid float for --effort");
                     std::process::exit(2);
                 });
+                o.effort_set = true;
             }
             "--json" => o.json_out = val(&a),
             "--with-kv4" => o.with_kv4 = true,
+            "--dir" => o.dir = val(&a),
+            "--shadow" => o.shadow_dir = Some(val(&a)),
+            "--strict-edits-only" => o.strict_edits_only = true,
+            "--no-shadow" => o.no_shadow = true,
+            "--plain" => o.plain = true,
             s if s.starts_with('-') => {
                 eprintln!("error: unknown option {s}\n\n{USAGE}");
                 std::process::exit(2);
@@ -286,6 +314,32 @@ fn main() {
             if failed {
                 std::process::exit(1);
             }
+        }
+        "tui" | "harness" => {
+            let ctx = if o.ctx_set { o.ctx } else { 32768 };
+            let max_new = if o.n_set { o.n } else { 1024 };
+            let effort = if o.effort_set { o.effort } else { 0.1 };
+            let workdir = if o.dir != "." {
+                o.dir
+            } else if let Some(first) = o.positional.first() {
+                first.clone()
+            } else {
+                ".".to_string()
+            };
+            let h_opts = harness::HarnessOpts {
+                workdir,
+                shadow_dir: o.shadow_dir,
+                model: o.model,
+                ctx,
+                max_new,
+                kv_bits: o.kv_bits,
+                effort,
+                temp: o.temp,
+                strict_edits_only: o.strict_edits_only,
+                no_shadow: o.no_shadow,
+                plain: o.plain,
+            };
+            harness::run_harness(h_opts);
         }
         other => {
             eprintln!("error: unknown command '{other}'\n\n{USAGE}");

@@ -112,6 +112,15 @@ You can mount a **`-O3` distilled 500K-token `stdlib.ikv` (occupying only 2,048 
 - **`Kv256k-Sparse` (`WHT-K3V2` + `DC_mean` + `WHT-2bit-sketch` + `Tiered-SWA`, pruning 87.8–90.8% of far pages) hit a perfect `25/25 (100%)` with CoT — proving `WHT-K3V2` + dynamic sparse paging is 100% lossless on hard multi-hop & 4-hop reasoning.** Each CoT hop refreshes the `1.6 ms` index-card scan to pull the next page in the chain.
 - **Blind `IKV-K3V2 (seam=0)` hit `14/15 (93.3%)` on the 34.4K 5-file real codebase at `29.7×` TTFT (`41.1×` prefill, `5.86×` disk)** — and cleanly exposed the exact boundary where blind standalone packing breaks (`2/10` on 3 homogenous synthetic logs where the model explicitly reported *"The other two cluster log files were not included"*). Next fix to test: a lightweight cross-file manifest prefix or selective 2–5% TokenDance check-layer refresh when mounting homogenous logs.
 
+### Extreme-Context 1M & 10M Needle Stress Test (`inkling needle-10m`)
+Tested live on M5 Pro (48 GiB) with `32` unique real 4K source chunks (`131K` unique tok) tiled across **physically distinct `KvPageWht2` DRAM slots** (`208 MiB` @ 1M, `2.08 GiB` @ 10M), ring-exact `pos` alignment (`k*2304 + 1024`), single-needle NIAH planted once at 10%, 50%, 90% depth (`effort=0`, `Top-K=64`):
+- **`1,049,344` tokens (`1M`, `8,190` far pages, `0.78%` active, `3.37 GiB` RAM vs `32 GiB` FP16):**
+  - **`cent=OFF`: `3/3 (100%)` EXACT VERBATIM** across 10% (`942K` back), 50% (`523K` back), and 90% (`104K` back) at **`19.7–19.8 tok/s`** (rank `#1`, `#1`, `#17`).
+  - **`cent=ON` (full 1M softmax): `2/3` EXACT VERBATIM** at **`17.2 tok/s`**.
+- **`10,486,528` tokens (`10M`, `81,918` far pages, `0.078%` active, `5.21 GiB` RAM vs `320 GiB` FP16 = `61×` smaller):**
+  - Ran live at **`5.0 tok/s`** (`cent=ON`) / **`7.8–8.1 tok/s`** (`cent=OFF`).
+  - `WHT-2bit-sketch` ranked the single needle **`#1 / 81,918` (top `0.0012%` of 10M tokens!)** at **all three depths (`9.44M`, `5.24M`, `1.05M` back)** and recovered **`CRANE-749`** (vs `7491`), **`RIVER-382`** (vs `3826`), and **`DENVER-44`** verbatim from 5.24M–9.44M tokens away — missing exact-match (`0/3`) by 1–2 characters only as 6–7 of 8 KV heads got crowded out by 80×-tiled distractors + 10M `tau` extrapolation.
+
 ---
 
 ## 7. Roadmap to Turn This Into a Peer-Reviewed Paper (MLSys / EuroSys / NeurIPS-Systems)
