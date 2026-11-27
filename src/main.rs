@@ -16,7 +16,7 @@ usage:
   inkling-ikv inspect <file.ikv> [more.ikv...]
   inkling-ikv check [-n 32] [-m MODEL] [-c 8192]
   inkling-ikv task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
-  inkling-ikv tui [--dir PATH] [--shadow PATH] [--sparse|--dense] [--top-k 64] [--kv-bits 3|4|16] [--effort 0.1] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
+  inkling-ikv tui [--dir PATH] [--shadow PATH] [--sparse|--dense] [--top-k 64] [--kv-bits 3|4|16] [--effort 0.1] [--temp 1.0] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
   inkling-ikv harness [same options as tui]
 
 commands:
@@ -43,7 +43,8 @@ options:
   --system TEXT          optional system prompt prefilled before mounted cartridges (read)
   --seam N               boundary tokens recomputed per file seam (default 0)
   -n N                   max new tokens (read: 512; check: 32; task-bench: 256; tui: 8192)
-  --temp T               sampling temperature (read/tui: default 0 = greedy)
+  --temp T               sampling temperature (tui: default 1.0 = Inkling preferred; read: default 0 = greedy)
+  --top-p P              nucleus sampling top-p for tui (default 0.95)
   --greedy               same as --temp 0
   --sparse               use Kv256k-Sparse backend (default in tui: 256K ctx, WHT-K3V2 + WHT-2bit-sketch + Tiered-SWA)
   --dense                use legacy Dense FP16 KV backend in tui (32K default ctx)
@@ -71,6 +72,8 @@ struct Opts {
     n: usize,
     n_set: bool,
     temp: f32,
+    temp_set: bool,
+    top_p: f32,
     top_k: usize,
     effort: f32,
     effort_set: bool,
@@ -113,6 +116,8 @@ fn parse() -> (String, Opts) {
         n: 512,
         n_set: false,
         temp: 0.0,
+        temp_set: false,
+        top_p: harness::INKLING_DEFAULT_TOP_P,
         top_k: 0,
         effort: 0.0,
         effort_set: false,
@@ -199,8 +204,18 @@ fn parse() -> (String, Opts) {
                     eprintln!("error: invalid float for --temp");
                     std::process::exit(2);
                 });
+                o.temp_set = true;
             }
-            "--greedy" => o.temp = 0.0,
+            "--top-p" => {
+                o.top_p = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid float for --top-p");
+                    std::process::exit(2);
+                });
+            }
+            "--greedy" => {
+                o.temp = 0.0;
+                o.temp_set = true;
+            }
             "--top-k" => {
                 o.top_k = val(&a).parse().unwrap_or_else(|_| {
                     eprintln!("error: invalid integer for --top-k");
@@ -331,6 +346,7 @@ fn main() {
             };
             let max_new = if o.n_set { o.n } else { 8192 };
             let effort = if o.effort_set { o.effort } else { 0.1 };
+            let temp = harness::resolve_tui_temp(o.temp, o.temp_set);
             let top_k = if o.top_k > 0 { o.top_k } else { 64 };
             let workdir = if o.dir != "." {
                 o.dir
@@ -348,7 +364,8 @@ fn main() {
                 max_new,
                 kv_bits: o.kv_bits,
                 effort,
-                temp: o.temp,
+                temp,
+                top_p: o.top_p,
                 strict_edits_only: o.strict_edits_only,
                 no_shadow: o.no_shadow,
                 plain: o.plain,

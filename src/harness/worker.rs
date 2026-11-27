@@ -45,6 +45,7 @@ pub struct WorkerConfig {
     pub effort: f32,
     pub max_new: usize,
     pub temp: f32,
+    pub top_p: f32,
     pub no_shadow: bool,
     pub sparse: bool,
     pub top_k_pages: usize,
@@ -99,6 +100,7 @@ pub enum WorkerCmd {
     },
     PackNow,
     SetEffort(f32),
+    SetTemp(f32),
     /// Toggle or explicitly switch KV backend (`Some(true)` = Kv256k-Sparse, `Some(false)` = Dense FP16, `None` = toggle).
     SetBackend(Option<bool>),
     ClearSession,
@@ -361,18 +363,20 @@ struct FgState {
     needs_close_model: bool,
     initialized: bool,
     effort: f32,
+    temp: f32,
     telemetry: TokenTelemetry,
     backup: Option<FgKvBackup>,
 }
 
 impl FgState {
-    fn new(max_ctx: usize, effort: f32) -> Self {
+    fn new(max_ctx: usize, effort: f32, temp: f32) -> Self {
         Self {
             pos: 0,
             pending: None,
             needs_close_model: false,
             initialized: false,
             effort,
+            temp,
             telemetry: TokenTelemetry::new(max_ctx),
             backup: None,
         }
@@ -514,9 +518,11 @@ fn fg_prefill(
     eng.reserve(end + 64, true);
     eng.set_tokens(fg.pos, &all);
 
+    let need_argmax = logits_end && temp <= 0.0;
     if all.len() == 1 {
         // Single-token advance: decode step avoids batch-arena allocation & runs fast matvec kernels.
-        eng.step(fg.pos, logits_end, logits_end).waitUntilCompleted();
+        eng.step(fg.pos, logits_end, need_argmax)
+            .waitUntilCompleted();
     } else {
         eng.ensure_batch(all.len().min(eng.chunk));
         let mut p0 = fg.pos;
@@ -525,7 +531,13 @@ fn fg_prefill(
             let t = (end - p0).min(eng.chunk);
             let cb = eng.gpu.cmd();
             let at_end = p0 + t == end;
-            eng.encode_prefill(&cb, p0, t, logits_end && at_end, logits_end && at_end);
+            eng.encode_prefill(
+                &cb,
+                p0,
+                t,
+                logits_end && at_end,
+                need_argmax && at_end,
+            );
             cb.commit();
             last = Some(cb);
             p0 += t;
@@ -594,7 +606,8 @@ fn ensure_system_initialized(
     }
 
     eng.reset();
-    fg_prefill(eng, None, fg, &sys_toks, true, false, cfg.temp)?;
+    let temp = fg.temp;
+    fg_prefill(eng, None, fg, &sys_toks, true, false, temp)?;
     fg.initialized = true;
     Ok(())
 }
@@ -827,8 +840,15 @@ fn fg_generate(
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
-        .unwrap_or(42);
-    let mut sampler = Sampler::new(cfg.temp, 64, 0.95, eng.softcap, seed);
+        .unwrap_or(42)
+        ^ (fg.pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut sampler = Sampler::new(
+        fg.temp,
+        crate::harness::INKLING_DEFAULT_TOP_K,
+        cfg.top_p,
+        eng.softcap,
+        seed,
+    );
     let eos = tk.eos;
     let mut dec = StreamDecoder::new();
 
@@ -1073,7 +1093,7 @@ fn run_worker_thread(
         )
     };
 
-    let mut fg = FgState::new(active_max_ctx, cfg.effort);
+    let mut fg = FgState::new(active_max_ctx, cfg.effort, cfg.temp);
     let _ = evt_tx.send(WorkerEvent::Ready {
         vocab: eng.n_vocab,
         max_ctx: active_max_ctx,
@@ -1142,8 +1162,9 @@ fn run_worker_thread(
                             fg.needs_close_model = false;
                         }
                         toks.extend(tk.encode(&msg, true));
+                        let temp = fg.temp;
                         if let Err(e) =
-                            fg_prefill(&eng, sparse.as_mut(), &mut fg, &toks, true, false, cfg.temp)
+                            fg_prefill(&eng, sparse.as_mut(), &mut fg, &toks, true, false, temp)
                         {
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         } else {
@@ -1154,6 +1175,20 @@ fn run_worker_thread(
                         "thinking effort set to {}",
                         format_effort(fg.effort)
                     )));
+                }
+                WorkerCmd::SetTemp(new_temp) => {
+                    fg.temp = new_temp.max(0.0);
+                    let desc = if fg.temp <= 0.0 {
+                        "greedy (temp=0)".to_string()
+                    } else {
+                        format!(
+                            "temp={:.2} (top_p={:.2}, top_k={})",
+                            fg.temp,
+                            cfg.top_p,
+                            crate::harness::INKLING_DEFAULT_TOP_K
+                        )
+                    };
+                    let _ = evt_tx.send(WorkerEvent::Info(format!("sampling set to {desc}")));
                 }
                 WorkerCmd::SetBackend(want_sparse_opt) => {
                     let want_sparse = want_sparse_opt.unwrap_or(sparse.is_none());
@@ -1261,6 +1296,7 @@ fn run_worker_thread(
                                     true,
                                 ));
                                 let close = tk.encode("\n<|end_message|>", true);
+                                let temp = fg.temp;
                                 if let Err(e) = fg_prefill(
                                     &eng,
                                     sparse.as_mut(),
@@ -1268,7 +1304,7 @@ fn run_worker_thread(
                                     &open,
                                     false,
                                     false,
-                                    cfg.temp,
+                                    temp,
                                 ) {
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                 } else {
@@ -1281,7 +1317,7 @@ fn run_worker_thread(
                                                 &close,
                                                 false,
                                                 false,
-                                                cfg.temp,
+                                                temp,
                                             );
                                             let _ = evt_tx
                                                 .send(WorkerEvent::Telemetry(fg.telemetry.clone()));
@@ -1324,7 +1360,8 @@ fn run_worker_thread(
                         fg.needs_close_model = false;
                     }
                     u_toks.extend(tk.encode(&u_str, true));
-                    match fg_prefill(&eng, sparse.as_mut(), &mut fg, &u_toks, false, true, cfg.temp)
+                    let temp = fg.temp;
+                    match fg_prefill(&eng, sparse.as_mut(), &mut fg, &u_toks, false, true, temp)
                     {
                         Ok(Some(first)) => {
                             let ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;
@@ -1392,6 +1429,7 @@ fn run_worker_thread(
                             } => {
                                 let head = format!("<|message_tool|>{tool}<|content_text|>");
                                 pending_toks.extend(tk.encode(&head, true));
+                                let temp = fg.temp;
                                 if let Err(e) = fg_prefill(
                                     &eng,
                                     sparse.as_mut(),
@@ -1399,7 +1437,7 @@ fn run_worker_thread(
                                     &pending_toks,
                                     false,
                                     false,
-                                    cfg.temp,
+                                    temp,
                                 ) {
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                     failed = true;
@@ -1430,6 +1468,7 @@ fn run_worker_thread(
                         continue;
                     }
 
+                    let temp = fg.temp;
                     match fg_prefill(
                         &eng,
                         sparse.as_mut(),
@@ -1437,7 +1476,7 @@ fn run_worker_thread(
                         &pending_toks,
                         false,
                         true,
-                        cfg.temp,
+                        temp,
                     ) {
                         Ok(Some(first)) => {
                             let ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;

@@ -24,6 +24,21 @@ use crate::harness::worker::{WorkerConfig, WorkerEvent, WorkerHandle};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// Inkling 2 Mini's official preferred sampling defaults (matching `inkling-engine`).
+pub const INKLING_DEFAULT_TEMP: f32 = 1.0;
+pub const INKLING_DEFAULT_TOP_P: f32 = 0.95;
+pub const INKLING_DEFAULT_TOP_K: usize = 64;
+
+/// Resolve sampling temperature for `tui`/`harness`: defaults to Inkling 2 Mini's
+/// preferred `1.0` unless explicitly overridden via `--temp` or `--greedy`.
+pub fn resolve_tui_temp(temp: f32, temp_set: bool) -> f32 {
+    if temp_set {
+        temp.max(0.0)
+    } else {
+        INKLING_DEFAULT_TEMP
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HarnessOpts {
     pub workdir: String,
@@ -35,6 +50,7 @@ pub struct HarnessOpts {
     pub kv_bits: u32,
     pub effort: f32,
     pub temp: f32,
+    pub top_p: f32,
     pub strict_edits_only: bool,
     pub no_shadow: bool,
     pub plain: bool,
@@ -104,8 +120,16 @@ pub fn run_harness(opts: HarnessOpts) {
     } else {
         format!("Dense FP16 (ctx={})", opts.ctx)
     };
+    let temp_desc = if opts.temp <= 0.0 {
+        "greedy (temp=0)".to_string()
+    } else {
+        format!(
+            "temp={}, top_p={}, top_k={}",
+            opts.temp, opts.top_p, INKLING_DEFAULT_TOP_K
+        )
+    };
     eprintln!(
-        "[harness] loading single-engine Inkling 2 Mini [{mode_desc}, kv-bits={}, effort={}]...",
+        "[harness] loading single-engine Inkling 2 Mini [{mode_desc}, kv-bits={}, effort={}, {temp_desc}]...",
         opts.kv_bits, opts.effort
     );
 
@@ -118,6 +142,7 @@ pub fn run_harness(opts: HarnessOpts) {
         effort: opts.effort,
         max_new: opts.max_new,
         temp: opts.temp,
+        top_p: opts.top_p,
         no_shadow: opts.no_shadow,
         sparse: opts.sparse,
         top_k_pages: opts.top_k_pages,
@@ -159,6 +184,8 @@ pub fn run_harness(opts: HarnessOpts) {
             model_short,
             kv_mode_label,
             opts.effort,
+            opts.temp,
+            opts.top_p,
             max_ctx,
             policy,
             shadow_arc,
@@ -170,6 +197,8 @@ pub fn run_harness(opts: HarnessOpts) {
             model_short,
             kv_mode_label,
             opts.effort,
+            opts.temp,
+            opts.top_p,
             max_ctx,
             policy,
             shadow_arc,
@@ -700,5 +729,18 @@ mod tests {
         assert_eq!(super::worker::resolve_engine_ctx(300000, false), 262016);
         assert_eq!(super::worker::resolve_sparse_ctx(128000, true, true), 128000);
         assert_eq!(super::worker::resolve_sparse_ctx(32768, false, false), 262144);
+    }
+
+    #[test]
+    fn test_tui_sampling_defaults_and_temp_override() {
+        // Default tui/harness sampling uses Inkling 2 Mini's preferred temp=1.0, top_p=0.95, top_k=64.
+        assert_eq!(super::resolve_tui_temp(0.0, false), 1.0);
+        assert_eq!(super::INKLING_DEFAULT_TEMP, 1.0);
+        assert!((super::INKLING_DEFAULT_TOP_P - 0.95).abs() < 1e-6);
+        assert_eq!(super::INKLING_DEFAULT_TOP_K, 64);
+        // Explicit --greedy / --temp 0 / custom --temp overrides cleanly.
+        assert_eq!(super::resolve_tui_temp(0.0, true), 0.0);
+        assert_eq!(super::resolve_tui_temp(-0.5, true), 0.0);
+        assert!((super::resolve_tui_temp(0.7, true) - 0.7).abs() < 1e-6);
     }
 }

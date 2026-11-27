@@ -295,12 +295,15 @@ struct TranscriptRecorder {
 }
 
 impl TranscriptRecorder {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         shadow_dir: &std::path::Path,
         workdir_name: &str,
         model_short: &str,
         kv_mode_label: &str,
         effort: f32,
+        temp: f32,
+        top_p: f32,
         max_ctx: usize,
     ) -> Option<Self> {
         let dir = shadow_dir.join("transcripts");
@@ -315,6 +318,14 @@ impl TranscriptRecorder {
             .append(true)
             .open(&path)
             .ok()?;
+        let sampling = if temp <= 0.0 {
+            "greedy (`temp=0`)".to_string()
+        } else {
+            format!(
+                "`temp={temp}`, `top_p={top_p}`, `top_k={}`",
+                crate::harness::INKLING_DEFAULT_TOP_K
+            )
+        };
         let _ = writeln!(
             file,
             "# inkling-ikv Session Transcript\n\n\
@@ -322,6 +333,7 @@ impl TranscriptRecorder {
              - **Model**: `{model_short}`\n\
              - **KV Backend**: `{kv_mode_label}` (ctx `{max_ctx}`)\n\
              - **Effort**: `{effort}`\n\
+             - **Sampling**: {sampling}\n\
              - **Started (Unix)**: `{ts}`\n\n---\n"
         );
         let _ = file.flush();
@@ -365,6 +377,8 @@ struct AgentApp {
     model_short: String,
     kv_mode_label: String,
     effort: f32,
+    temp: f32,
+    top_p: f32,
     policy: PermissionPolicy,
     shadow: Arc<Mutex<ShadowStore>>,
     worker: WorkerHandle,
@@ -404,6 +418,8 @@ impl AgentApp {
         model_short: String,
         kv_mode_label: String,
         effort: f32,
+        temp: f32,
+        top_p: f32,
         max_ctx: usize,
         policy: PermissionPolicy,
         shadow: Arc<Mutex<ShadowStore>>,
@@ -416,6 +432,8 @@ impl AgentApp {
             &model_short,
             &kv_mode_label,
             effort,
+            temp,
+            top_p,
             max_ctx,
         );
         let transcript_hint = recorder
@@ -427,6 +445,8 @@ impl AgentApp {
             model_short,
             kv_mode_label: kv_mode_label.clone(),
             effort,
+            temp,
+            top_p,
             policy,
             shadow,
             worker,
@@ -457,9 +477,14 @@ impl AgentApp {
         } else {
             "AUTO-EDIT + AUTO-READ in workdir (shells, deletes, .git/.shadow-ikv & escapes prompt)"
         };
+        let temp_lbl = if temp <= 0.0 {
+            "greedy".to_string()
+        } else {
+            format!("temp={temp}")
+        };
         app.push_line(
             LineStyle::System,
-            format!("Ready [{kv_mode_label}] · policy: {mode_desc}{transcript_hint} · type /help"),
+            format!("Ready [{kv_mode_label} · {temp_lbl}] · policy: {mode_desc}{transcript_hint} · type /help"),
         );
         app
     }
@@ -1194,6 +1219,7 @@ impl AgentApp {
                     "  /pack-now      prioritize & pack all pending/stale workspace files into .shadow-ikv/",
                     "  /strict        toggle --strict-edits-only permission mode",
                     "  /effort <f>    set thinking effort level (0.0 .. 1.0)",
+                    "  /temp <f>      set sampling temperature (default 1.0; 0 = greedy)",
                     "  /backend       toggle KV backend (Kv256k-Sparse 256K <-> Dense FP16) [also /sparse, /dense]",
                     "  /transcript    show path to auto-saved session transcript markdown",
                     "  /clear         reset conversation context & transcript",
@@ -1363,6 +1389,34 @@ impl AgentApp {
                     }
                     _ => {
                         self.push_line(LineStyle::Error, "usage: /effort <0.0..1.0>");
+                    }
+                }
+            }
+            "/temp" => {
+                if arg.is_empty() {
+                    let cur = if self.temp <= 0.0 {
+                        "greedy (0.0)".to_string()
+                    } else {
+                        format!(
+                            "{:.2} (top_p={:.2}, top_k={})",
+                            self.temp,
+                            self.top_p,
+                            crate::harness::INKLING_DEFAULT_TOP_K
+                        )
+                    };
+                    self.push_line(
+                        LineStyle::System,
+                        format!("current sampling temp: {cur} (usage: /temp <0.0..2.0>, 0 = greedy)"),
+                    );
+                    return;
+                }
+                match arg.parse::<f32>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => {
+                        self.temp = v.clamp(0.0, 2.0);
+                        self.worker.send_fg(WorkerCmd::SetTemp(self.temp));
+                    }
+                    _ => {
+                        self.push_line(LineStyle::Error, "usage: /temp <0.0..2.0> (0 = greedy)");
                     }
                 }
             }
@@ -2002,6 +2056,8 @@ pub fn run_tui_loop(
     model_short: String,
     kv_mode_label: String,
     effort: f32,
+    temp: f32,
+    top_p: f32,
     max_ctx: usize,
     policy: PermissionPolicy,
     shadow: Arc<Mutex<ShadowStore>>,
@@ -2013,6 +2069,8 @@ pub fn run_tui_loop(
         model_short,
         kv_mode_label,
         effort,
+        temp,
+        top_p,
         max_ctx,
         policy,
         shadow,
@@ -2124,6 +2182,8 @@ pub fn run_plain_loop(
     model_short: String,
     kv_mode_label: String,
     effort: f32,
+    temp: f32,
+    top_p: f32,
     max_ctx: usize,
     policy: PermissionPolicy,
     shadow: Arc<Mutex<ShadowStore>>,
@@ -2134,6 +2194,8 @@ pub fn run_plain_loop(
         model_short,
         kv_mode_label,
         effort,
+        temp,
+        top_p,
         max_ctx,
         policy,
         shadow,
