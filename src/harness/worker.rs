@@ -125,6 +125,7 @@ pub enum WorkerEvent {
         gen_tps: f64,
         ttft_ms: f64,
         cancelled: bool,
+        hit_max_new: bool,
     },
     Info(String),
     Error(String),
@@ -574,6 +575,7 @@ fn fg_generate(
             gen_tps: 0.0,
             ttft_ms,
             cancelled: false,
+            hit_max_new: false,
         });
         return;
     }
@@ -677,6 +679,7 @@ fn fg_generate(
         fg.pending = Some(tok);
     }
 
+    let hit_max_new = !cancelled && tok != eos && n >= max_gen;
     fg.needs_close_model = tok != eos;
     fg.telemetry.generated_tok += n;
     let gen_secs = t0.elapsed().as_secs_f64().max(1e-9);
@@ -689,6 +692,7 @@ fn fg_generate(
         gen_tps,
         ttft_ms,
         cancelled,
+        hit_max_new,
     });
 }
 

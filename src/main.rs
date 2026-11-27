@@ -16,7 +16,7 @@ usage:
   inkling-ikv inspect <file.ikv> [more.ikv...]
   inkling-ikv check [-n 32] [-m MODEL] [-c 8192]
   inkling-ikv task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
-  inkling-ikv tui [--dir PATH] [--shadow PATH] [--kv-bits 3|4|16] [--effort 0.1] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 32768] [-n 1024]
+  inkling-ikv tui [--dir PATH] [--shadow PATH] [--kv-bits 3|4|16] [--effort 0.1] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 32768] [-n 8192]
   inkling-ikv harness [same options as tui]
 
 commands:
@@ -42,7 +42,7 @@ options:
   -f, --file PATH        read prompt text from a file (read)
   --system TEXT          optional system prompt prefilled before mounted cartridges (read)
   --seam N               boundary tokens recomputed per file seam (default 0)
-  -n N                   max new tokens (read: 512; check: 32; task-bench: 256; tui: 1024)
+  -n N                   max new tokens (read: 512; check: 32; task-bench: 256; tui: 8192)
   --temp T               sampling temperature (read/tui: default 0 = greedy)
   --greedy               same as --temp 0
   --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%)
@@ -317,7 +317,7 @@ fn main() {
         }
         "tui" | "harness" => {
             let ctx = if o.ctx_set { o.ctx } else { 32768 };
-            let max_new = if o.n_set { o.n } else { 1024 };
+            let max_new = if o.n_set { o.n } else { 8192 };
             let effort = if o.effort_set { o.effort } else { 0.1 };
             let workdir = if o.dir != "." {
                 o.dir

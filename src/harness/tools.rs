@@ -232,6 +232,11 @@ impl<'a> JsonParser<'a> {
             match self.peek() {
                 Some(b',') => {
                     self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(JsonValue::Array(items));
+                    }
                 }
                 Some(b']') => {
                     self.pos += 1;
@@ -264,6 +269,11 @@ impl<'a> JsonParser<'a> {
             match self.peek() {
                 Some(b',') => {
                     self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Ok(JsonValue::Object(pairs));
+                    }
                 }
                 Some(b'}') => {
                     self.pos += 1;
@@ -476,7 +486,11 @@ pub fn extract_tool_calls(text: &str) -> Vec<Result<ParsedToolCall, String>> {
             if let (Some(lb), Some(rb)) = (tail.find('{'), tail.rfind('}')) {
                 if rb > lb {
                     results.push(parse_tool_json_object(&tail[lb..=rb]));
+                } else {
+                    results.push(Err("unclosed <tool_call> block".to_string()));
                 }
+            } else {
+                results.push(Err("unclosed <tool_call> block (truncated before '}')".to_string()));
             }
             break;
         }
@@ -508,7 +522,7 @@ pub fn strip_tool_call_blocks(text: &str) -> String {
 
 pub fn build_system_prompt(workdir_name: &str) -> String {
     format!(
-        "You are Inkling, a precise local Rust/systems coding agent operating in workspace `{workdir_name}`.\n\
+        "You are Inkling, a precise local software engineering agent operating in workspace `{workdir_name}`.\n\
          When you need to inspect or modify files or run a command, emit one or more tool calls using ONLY this exact XML+JSON format:\n\
          <tool_call>{{\"tool\":\"list_files\",\"path\":\".\"}}</tool_call>\n\
          <tool_call>{{\"tool\":\"search_files\",\"path\":\".\",\"pattern\":\"fn main\"}}</tool_call>\n\

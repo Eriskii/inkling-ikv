@@ -27,7 +27,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_TOOL_TURNS_PER_PROMPT: usize = 8;
 const CMD_TIMEOUT_SECS: u64 = 120;
 
 // =============================================================================
@@ -490,6 +489,7 @@ impl AgentApp {
                     gen_tps,
                     ttft_ms,
                     cancelled,
+                    hit_max_new,
                 } => {
                     self.generating = false;
                     self.live_thinking.clear();
@@ -514,7 +514,13 @@ impl AgentApp {
                         self.push_line(LineStyle::Assistant, prose);
                     }
 
-                    let tag = if cancelled { "stopped" } else { "done" };
+                    let tag = if cancelled {
+                        "stopped"
+                    } else if hit_max_new {
+                        "truncated (hit -n)"
+                    } else {
+                        "done"
+                    };
                     self.push_line(
                         LineStyle::System,
                         format!(
@@ -523,34 +529,35 @@ impl AgentApp {
                     );
 
                     if !parsed_calls.is_empty() {
-                        if self.tool_turns_this_prompt >= MAX_TOOL_TURNS_PER_PROMPT {
-                            self.push_line(
-                                LineStyle::Error,
-                                format!(
-                                    "reached max {MAX_TOOL_TURNS_PER_PROMPT} tool turns for this prompt"
-                                ),
-                            );
-                        } else {
-                            self.tool_turns_this_prompt += 1;
-                            self.batch_results.clear();
-                            for res in parsed_calls {
-                                match res {
-                                    Ok(call) => self.pending_tools.push_back(call),
-                                    Err(err) => {
-                                        self.push_line(
-                                            LineStyle::Error,
-                                            format!("malformed tool_call: {err}"),
-                                        );
-                                        self.batch_results.push(ToolResultItem::Text {
-                                            tool: "parse_error".to_string(),
-                                            target: String::new(),
-                                            body: format!("Error parsing tool_call JSON: {err}"),
-                                        });
-                                    }
+                        self.tool_turns_this_prompt += 1;
+                        self.batch_results.clear();
+                        for res in parsed_calls {
+                            match res {
+                                Ok(call) => self.pending_tools.push_back(call),
+                                Err(err) => {
+                                    let msg = if hit_max_new {
+                                        format!(
+                                            "tool_call truncated at {gen_toks}-token output limit before </tool_call> ({err})"
+                                        )
+                                    } else {
+                                        format!("malformed tool_call: {err}")
+                                    };
+                                    self.push_line(LineStyle::Error, msg.clone());
+                                    self.batch_results.push(ToolResultItem::Text {
+                                        tool: "parse_error".to_string(),
+                                        target: String::new(),
+                                        body: if hit_max_new {
+                                            format!(
+                                                "Output hit the {gen_toks}-token generation limit before closing </tool_call>. Split large writes into smaller files or incremental edit_file steps."
+                                            )
+                                        } else {
+                                            format!("Error parsing tool_call JSON: {err}")
+                                        },
+                                    });
                                 }
                             }
-                            self.advance_tool_queue();
                         }
+                        self.advance_tool_queue();
                     }
                 }
                 WorkerEvent::Info(msg) => {
