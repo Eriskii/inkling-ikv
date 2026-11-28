@@ -13,10 +13,11 @@
 use crate::harness::shadow::{read_indexable_file, ShadowState, ShadowStore};
 use crate::harness::telemetry::{fmt_tok_compact, TokenTelemetry};
 use crate::ikv::{
-    self, format_file_document, kv_bits_to_format, pack_tokens_to_ikv_preemptible,
-    stitch_ikv_into_kv256k, stitch_mounted_ikvs, MountedIkv, PackOutcome,
+    self, format_file_document, kv_bits_to_format, map_byte_span_to_tokens,
+    pack_tokens_to_ikv_preemptible, stitch_ikv_into_kv256k, stitch_ikv_slice_dense,
+    stitch_ikv_slice_kv256k, stitch_mounted_ikvs, MountedIkv, PackOutcome, SliceStitchStats,
 };
-use inkling::engine::{Engine, HD, NKV, N_SLOT};
+use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
 use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::tokenizer::Tokenizer;
@@ -42,13 +43,16 @@ pub struct WorkerConfig {
     pub ctx: usize,
     pub ctx_set: bool,
     pub kv_bits: u32,
+    pub pool_bits: u32,
     pub effort: f32,
     pub max_new: usize,
     pub temp: f32,
     pub top_p: f32,
     pub no_shadow: bool,
+    pub no_ikv: bool,
     pub sparse: bool,
     pub top_k_pages: usize,
+    pub no_tools: bool,
     pub system_prompt: String,
 }
 
@@ -74,6 +78,46 @@ pub fn resolve_sparse_ctx(requested_ctx: usize, ctx_set: bool, started_sparse: b
     raw.div_ceil(128) * 128
 }
 
+/// Resolve `Kv256kPool` page size (`page_toks`): keep finer 64-token pages up through 256K
+/// (`<= 262_144`), and switch to 128-token pages only above 256K (512K–1M contexts).
+pub fn resolve_sparse_page_toks(sparse_ctx: usize) -> usize {
+    if sparse_ctx > 262_144 {
+        128
+    } else {
+        64
+    }
+}
+
+/// Resolve `Kv256kPool` `top_k_pages`: when `requested_top_k == 0` (auto), keep an identical
+/// 8,192-token sharp far-attention budget (`128` at `page_toks = 64`, `64` at `page_toks = 128`);
+/// otherwise clamp explicit overrides to `1..=128`.
+pub fn resolve_sparse_top_k(requested_top_k: usize, page_toks: usize) -> usize {
+    let pt = page_toks.max(1);
+    if requested_top_k == 0 {
+        (8192 / pt).clamp(1, 128)
+    } else {
+        requested_top_k.clamp(1, 128)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum IkvChainSegment {
+    /// Literal text injected before, between, or after `.ikv` slices (e.g. shell exit header,
+    /// `echo =====` separator, or `[lines A..=B of N]` header).
+    Literal(String),
+    /// Byte-span slice `[byte_start..byte_end)` of raw file text backed by a fresh `.ikv` cartridge.
+    Slice {
+        rel_path: String,
+        ikv_path: PathBuf,
+        byte_start: usize,
+        byte_end: usize,
+        file_len: usize,
+        file_ends_with_nl: bool,
+        label: String,
+        raw_fallback: String,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub enum ToolResultItem {
     Text {
@@ -86,6 +130,10 @@ pub enum ToolResultItem {
         tool: String,
         rel_path: String,
         ikv_path: PathBuf,
+    },
+    MountIkvChain {
+        tool: String,
+        segments: Vec<IkvChainSegment>,
     },
 }
 
@@ -362,6 +410,7 @@ struct FgState {
     /// so we should emit `<|end_message|>` before opening the next user/system turn.
     needs_close_model: bool,
     initialized: bool,
+    pinned_first_user: bool,
     effort: f32,
     temp: f32,
     telemetry: TokenTelemetry,
@@ -375,6 +424,7 @@ impl FgState {
             pending: None,
             needs_close_model: false,
             initialized: false,
+            pinned_first_user: false,
             effort,
             temp,
             telemetry: TokenTelemetry::new(max_ctx),
@@ -394,6 +444,7 @@ impl FgState {
         self.pending = None;
         self.needs_close_model = false;
         self.initialized = false;
+        self.pinned_first_user = false;
         self.telemetry.clear();
         eng.reset();
     }
@@ -411,9 +462,13 @@ fn format_effort(e: f32) -> String {
     }
 }
 
-fn build_initial_system_text(system_prompt: &str, effort: f32) -> String {
+fn build_initial_system_text(system_prompt: &str, effort: f32, no_tools: bool) -> String {
     let eff = format_effort(effort);
-    let tool_specs = crate::harness::tools::build_tool_declare_json();
+    let tool_specs = if no_tools {
+        crate::harness::tools::build_tool_declare_json_read_only()
+    } else {
+        crate::harness::tools::build_tool_declare_json()
+    };
     format!(
         "<|message_system|>tool_declare<|content_xml|>{tool_specs}<|end_message|>\
          <|message_system|><|content_text|>{system_prompt}<|end_message|>\
@@ -570,7 +625,7 @@ fn ensure_system_initialized(
     if fg.initialized {
         return Ok(());
     }
-    let sys_text = build_initial_system_text(&cfg.system_prompt, fg.effort);
+    let sys_text = build_initial_system_text(&cfg.system_prompt, fg.effort, cfg.no_tools);
     let sys_toks = tk.encode(&sys_text, true);
 
     if let Some(sb) = sparse.as_deref_mut() {
@@ -598,6 +653,16 @@ fn ensure_system_initialized(
         sb.pool
             .load_session_from_engine(&mut sb.sess, sys_toks.len(), 0)?;
         eng.shrink_kv();
+
+        // Pin the head (first 2 pages) and tail (last 2 pages) of the system prompt, capped at half of Top-K.
+        let pt = sb.pool.cfg.page_toks;
+        let max_pinned = sparse_max_pinned(&sb.pool);
+        let head_toks = (2 * pt).min(sys_toks.len());
+        sb.sess.pin_pos_range_capped(0, head_toks, pt, max_pinned);
+        let tail_start = sys_toks.len().saturating_sub(2 * pt);
+        let tail_toks = sys_toks.len().saturating_sub(tail_start);
+        sb.sess
+            .pin_pos_range_capped(tail_start, tail_toks, pt, max_pinned);
 
         fg.pos = sb.sess.pos;
         fg.telemetry.sys_tok = sys_toks.len();
@@ -627,7 +692,16 @@ fn fg_stitch_ikv(
     let disk_bytes = cart.file_bytes;
 
     let st = if let Some(sb) = sparse.as_deref_mut() {
-        stitch_ikv_into_kv256k(eng, &mut sb.pool, &mut sb.sess, &cart)?
+        let start_pos = sb.sess.pos;
+        let st = stitch_ikv_into_kv256k(eng, &mut sb.pool, &mut sb.sess, &cart)?;
+        // Pin tool-message boundary + mounted file header pages so file paths & doc headers stay sharp.
+        let pt = sb.pool.cfg.page_toks;
+        let max_pinned = sparse_max_pinned(&sb.pool);
+        let pin_start = start_pos.saturating_sub(16);
+        let pin_len = (start_pos + 128).min(st.end_pos).saturating_sub(pin_start);
+        sb.sess
+            .pin_pos_range_capped(pin_start, pin_len, pt, max_pinned);
+        st
     } else {
         let new_end = fg.pos + n_toks;
         if new_end + 128 >= eng.max_ctx {
@@ -645,6 +719,53 @@ fn fg_stitch_ikv(
     fg.telemetry.mounted_ikv_bytes += disk_bytes;
     fg.telemetry.mounted_stitch_ms_tenths += (elapsed_ms * 10.0).round() as u64;
     Ok((st.mounted_tokens, elapsed_ms, disk_bytes))
+}
+
+/// Stitch a sub-cartridge token range `[t_start..t_end)` directly at `fg.pos` in Dense or Sparse.
+fn fg_stitch_ikv_slice(
+    eng: &Engine,
+    mut sparse: Option<&mut SparseBackend<'_>>,
+    fg: &mut FgState,
+    cart: &MountedIkv,
+    t_start: usize,
+    t_end: usize,
+    load_eof_swa_and_cs: bool,
+) -> Result<SliceStitchStats, String> {
+    let st = if let Some(sb) = sparse.as_deref_mut() {
+        let start_pos = sb.sess.pos;
+        let st = stitch_ikv_slice_kv256k(
+            eng,
+            &mut sb.pool,
+            &mut sb.sess,
+            cart,
+            t_start,
+            t_end,
+            load_eof_swa_and_cs,
+        )?;
+        // Pin first 1–2 pages of each stitched slice so headers/symbols stay sharp in Sparse retrieval.
+        let pt = sb.pool.cfg.page_toks;
+        let max_pinned = sparse_max_pinned(&sb.pool);
+        let pin_start = start_pos.saturating_sub(16);
+        let pin_len = (start_pos + 128).min(st.end_pos).saturating_sub(pin_start);
+        sb.sess
+            .pin_pos_range_capped(pin_start, pin_len, pt, max_pinned);
+        st
+    } else {
+        let len = t_end.saturating_sub(t_start);
+        let new_end = fg.pos + len;
+        if new_end + 128 >= eng.max_ctx {
+            return Err(format!(
+                "stitching {} slice ({len} tok) would exceed ctx {} (current {})",
+                cart.header.source_name, eng.max_ctx, fg.pos
+            ));
+        }
+        stitch_ikv_slice_dense(eng, cart, fg.pos, t_start, t_end, load_eof_swa_and_cs)?
+    };
+    fg.pos = st.end_pos;
+    fg.telemetry.mounted_ikv_tok += st.stitched_tokens;
+    fg.telemetry.mounted_ikv_bytes += st.disk_bytes_read;
+    fg.telemetry.mounted_stitch_ms_tenths += (st.stitch_ms * 10.0).round() as u64;
+    Ok(st)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1002,6 +1123,12 @@ fn fg_generate(
 // Worker Main Loop (Cooperative Foreground Priority 1 + Idle Shadow Priority 2)
 // =============================================================================
 
+/// Safe cap on pinned pages per session so structural pins never consume more than half of Top-K.
+#[inline]
+fn sparse_max_pinned(pool: &Kv256kPool<'_>) -> usize {
+    (pool.cfg.top_k_pages / 2).max(4)
+}
+
 fn init_sparse_backend<'a>(
     eng: &'a Engine,
     cfg: &WorkerConfig,
@@ -1010,11 +1137,11 @@ fn init_sparse_backend<'a>(
         return Err("Kv256k-Sparse requires M5 fp16 tensor path".to_string());
     }
     let sparse_ctx = resolve_sparse_ctx(cfg.ctx, cfg.ctx_set, cfg.sparse);
-    let pt = if sparse_ctx > 65536 { 128usize } else { 64usize };
-    let sparse_bits = if cfg.kv_bits == 4 { 4u32 } else { 3u32 };
-    let top_k = cfg.top_k_pages.clamp(1, 128);
+    let pt = resolve_sparse_page_toks(sparse_ctx);
+    let sparse_bits = if cfg.pool_bits == 3 { 3u32 } else { 4u32 };
+    let top_k = resolve_sparse_top_k(cfg.top_k_pages, pt);
     let n_pages = sparse_ctx.div_ceil(pt) + 8;
-    let hot_pages = n_pages.min(4096);
+    let hot_pages = n_pages.min(4200);
     let comp_pb = Kv256kPool::full_comp_page_bytes(pt, sparse_bits);
     let sum_pb = Kv256kPool::summary_page_bytes_for(true);
     let est_bytes = hot_pages * comp_pb + n_pages * sum_pb + (512usize << 20);
@@ -1039,7 +1166,7 @@ fn init_sparse_backend<'a>(
     let pool = Kv256kPool::try_new(eng, pool_cfg)?;
     let bits_tag = if sparse_bits == 4 { "KV4" } else { "K3V2" };
     let lbl = format!(
-        "SPARSE {} ({bits_tag}·TopK={top_k})",
+        "SPARSE {} ({bits_tag}·P{pt}·TopK={top_k})",
         fmt_tok_compact(sparse_ctx)
     );
     Ok((
@@ -1101,7 +1228,8 @@ fn run_worker_thread(
     });
     let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
 
-    let mut last_status = if cfg.no_shadow {
+    let shadow_disabled = cfg.no_shadow || cfg.no_ikv;
+    let mut last_status = if shadow_disabled {
         ShadowWorkerStatus::Disabled
     } else {
         ShadowWorkerStatus::Idle
@@ -1131,10 +1259,13 @@ fn run_worker_thread(
                     return;
                 }
                 WorkerCmd::PackNow => {
-                    if cfg.no_shadow {
-                        let _ = evt_tx.send(WorkerEvent::Info(
-                            "shadow compiler disabled (--no-shadow)".to_string(),
-                        ));
+                    if shadow_disabled {
+                        let msg = if cfg.no_ikv {
+                            ".ikv caching disabled (--no-ikv)".to_string()
+                        } else {
+                            "shadow compiler disabled (--no-shadow)".to_string()
+                        };
+                        let _ = evt_tx.send(WorkerEvent::Info(msg));
                     } else {
                         if let Ok(mut st) = shadow.lock() {
                             st.enqueue_all_pending(true);
@@ -1255,6 +1386,12 @@ fn run_worker_thread(
                     abs_path,
                     ikv_path,
                 } => {
+                    if cfg.no_ikv {
+                        let _ = evt_tx.send(WorkerEvent::Error(
+                            ".ikv mounting is disabled in --no-ikv mode".to_string(),
+                        ));
+                        continue;
+                    }
                     emit_status(ShadowWorkerStatus::PausedGpuActive);
                     if sparse.is_none() {
                         fg.ensure_restored(&eng);
@@ -1359,11 +1496,22 @@ fn run_worker_thread(
                         u_toks.extend(tk.encode("<|end_message|><|content_model_end_sampling|>", true));
                         fg.needs_close_model = false;
                     }
+                    let user_start = fg.pos + usize::from(fg.pending.is_some());
                     u_toks.extend(tk.encode(&u_str, true));
                     let temp = fg.temp;
                     match fg_prefill(&eng, sparse.as_mut(), &mut fg, &u_toks, false, true, temp)
                     {
                         Ok(Some(first)) => {
+                            if !fg.pinned_first_user {
+                                if let Some(sb) = sparse.as_mut() {
+                                    let pt = sb.pool.cfg.page_toks;
+                                    let max_pinned = sparse_max_pinned(&sb.pool);
+                                    let pin_len = (2 * pt).min(u_toks.len());
+                                    sb.sess
+                                        .pin_pos_range_capped(user_start, pin_len, pt, max_pinned);
+                                }
+                                fg.pinned_first_user = true;
+                            }
                             let ttft_ms = t_turn.elapsed().as_secs_f64() * 1e3;
                             let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
                             fg_generate(
@@ -1462,6 +1610,260 @@ fn run_worker_thread(
                                 }
                                 pending_toks.extend(tk.encode("<|end_message|>", true));
                             }
+                            ToolResultItem::MountIkvChain { tool, segments } => {
+                                let head = format!("<|message_tool|>{tool}<|content_text|>");
+                                pending_toks.extend(tk.encode(&head, true));
+
+                                enum PlannedSeg {
+                                    RawToks(Vec<u32>),
+                                    MappedSlice {
+                                        cart: MountedIkv,
+                                        tokens: Vec<u32>,
+                                        label: String,
+                                        t_start: usize,
+                                        t_end: usize,
+                                        lead_toks: Vec<u32>,
+                                        trail_toks: Vec<u32>,
+                                        at_file_eof: bool,
+                                        file_ends_with_nl: bool,
+                                    },
+                                }
+
+                                // 1. Pre-plan every segment (exact byte->token verification before touching KV)
+                                let mut planned: Vec<PlannedSeg> = Vec::with_capacity(segments.len());
+                                for seg in segments {
+                                    match seg {
+                                        IkvChainSegment::Literal(lit) => {
+                                            planned.push(PlannedSeg::RawToks(tk.encode(&lit, false)));
+                                        }
+                                        IkvChainSegment::Slice {
+                                            rel_path,
+                                            ikv_path,
+                                            byte_start,
+                                            byte_end,
+                                            file_len,
+                                            file_ends_with_nl,
+                                            label,
+                                            raw_fallback,
+                                        } => {
+                                            let p_str = ikv_path.to_string_lossy().to_string();
+                                            let mapped_ok = (|| -> Option<PlannedSeg> {
+                                                let cart = MountedIkv::open(&p_str).ok()?;
+                                                cart.validate_for_engine(&eng).ok()?;
+                                                let tokens = cart.read_all_tokens().ok()?;
+                                                let hdr_len =
+                                                    format!("// === FILE: {rel_path} ===\n").len();
+                                                let m = map_byte_span_to_tokens(
+                                                    &tokens,
+                                                    hdr_len + byte_start,
+                                                    hdr_len + byte_end,
+                                                    &raw_fallback,
+                                                    |t| tk.decode_bytes(t),
+                                                )?;
+                                                if m.t_end <= m.t_start {
+                                                    return None;
+                                                }
+                                                let lead_toks = if m.lead_text.is_empty() {
+                                                    Vec::new()
+                                                } else {
+                                                    tk.encode(&m.lead_text, false)
+                                                };
+                                                let trail_toks = if m.trail_text.is_empty() {
+                                                    Vec::new()
+                                                } else {
+                                                    tk.encode(&m.trail_text, false)
+                                                };
+                                                Some(PlannedSeg::MappedSlice {
+                                                    cart,
+                                                    tokens,
+                                                    label,
+                                                    t_start: m.t_start,
+                                                    t_end: m.t_end,
+                                                    lead_toks,
+                                                    trail_toks,
+                                                    at_file_eof: byte_end == file_len,
+                                                    file_ends_with_nl,
+                                                })
+                                            })();
+                                            match mapped_ok {
+                                                Some(ps) => planned.push(ps),
+                                                None => planned.push(PlannedSeg::RawToks(
+                                                    tk.encode(&raw_fallback, false),
+                                                )),
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 2. Compute suffix token counts so earlier slices know whether >= EXT tokens follow
+                                let n_segs = planned.len();
+                                let seg_lens: Vec<usize> = planned
+                                    .iter()
+                                    .map(|p| match p {
+                                        PlannedSeg::RawToks(v) => v.len(),
+                                        PlannedSeg::MappedSlice {
+                                            t_start,
+                                            t_end,
+                                            lead_toks,
+                                            trail_toks,
+                                            ..
+                                        } => lead_toks.len() + (t_end - t_start) + trail_toks.len(),
+                                    })
+                                    .collect();
+                                let mut after_toks = vec![0usize; n_segs];
+                                let mut running_after = 0usize;
+                                for idx in (0..n_segs).rev() {
+                                    after_toks[idx] = running_after;
+                                    running_after += seg_lens[idx];
+                                }
+
+                                // 3. Execute ordered hybrid stitch / prefill chain
+                                for (idx, seg) in planned.into_iter().enumerate() {
+                                    match seg {
+                                        PlannedSeg::RawToks(toks) => {
+                                            pending_toks.extend(toks);
+                                        }
+                                        PlannedSeg::MappedSlice {
+                                            cart,
+                                            tokens,
+                                            label,
+                                            t_start,
+                                            mut t_end,
+                                            lead_toks,
+                                            mut trail_toks,
+                                            at_file_eof,
+                                            file_ends_with_nl,
+                                        } => {
+                                            let is_last_seg = idx + 1 == n_segs;
+                                            // `format_file_document` appends one extra '\n' at EOF.
+                                            // When slicing through exact EOF, absorb that 1-token '\n'
+                                            // so `cat` / `tail` / `sed -n 'A,$p'` hit Case 2 (0-prefill)!
+                                            if at_file_eof
+                                                && t_end < cart.n_tokens()
+                                                && cart.n_tokens() - t_end <= 2
+                                                && (is_last_seg || file_ends_with_nl)
+                                            {
+                                                let rem_all_nl = tokens[t_end..cart.n_tokens()]
+                                                    .iter()
+                                                    .all(|&t| {
+                                                        tk.decode_bytes(t)
+                                                            .iter()
+                                                            .all(|&b| b == b'\n')
+                                                    });
+                                                let trail_all_nl = trail_toks.iter().all(|&t| {
+                                                    tk.decode_bytes(t)
+                                                        .iter()
+                                                        .all(|&b| b == b'\n')
+                                                });
+                                                if rem_all_nl && trail_all_nl {
+                                                    t_end = cart.n_tokens();
+                                                    trail_toks.clear();
+                                                }
+                                            }
+
+                                            let s_len = t_end - t_start;
+                                            let following = trail_toks.len() + after_toks[idx];
+                                            let need_tail = EXT.saturating_sub(following);
+
+                                            // Determine stitching plan: Some((stitch_end, load_eof_swa_cs))
+                                            let plan: Option<(usize, bool)> = if t_start == 0
+                                                && t_end == cart.n_tokens()
+                                                && lead_toks.is_empty()
+                                                && trail_toks.is_empty()
+                                            {
+                                                // Case 1: Whole file
+                                                Some((t_end, true))
+                                            } else if t_end == cart.n_tokens() && s_len >= EXT {
+                                                // Case 2: EOF tail >= EXT (0 tokens prefilled!)
+                                                Some((t_end, true))
+                                            } else if following >= EXT && s_len >= 128 {
+                                                // Case 3: Earlier chained slice with >= EXT tokens following (100% stitched!)
+                                                Some((t_end, false))
+                                            } else if s_len > need_tail + 128 {
+                                                // Case 4: Hybrid mid-file slice (stitch prefix, prefill last `need_tail` tokens!)
+                                                Some((t_end - need_tail, false))
+                                            } else {
+                                                // Case 5: Short slice -> exact raw prefill fallback
+                                                None
+                                            };
+
+                                            if let Some((stitch_end, load_eof)) = plan {
+                                                pending_toks.extend_from_slice(&lead_toks);
+                                                if !pending_toks.is_empty() || fg.pending.is_some()
+                                                {
+                                                    let temp = fg.temp;
+                                                    if let Err(e) = fg_prefill(
+                                                        &eng,
+                                                        sparse.as_mut(),
+                                                        &mut fg,
+                                                        &pending_toks,
+                                                        false,
+                                                        false,
+                                                        temp,
+                                                    ) {
+                                                        let _ = evt_tx.send(WorkerEvent::Error(e));
+                                                        failed = true;
+                                                        break;
+                                                    }
+                                                    pending_toks.clear();
+                                                }
+
+                                                match fg_stitch_ikv_slice(
+                                                    &eng,
+                                                    sparse.as_mut(),
+                                                    &mut fg,
+                                                    &cart,
+                                                    t_start,
+                                                    stitch_end,
+                                                    load_eof,
+                                                ) {
+                                                    Ok(st) => {
+                                                        let _ = evt_tx.send(
+                                                            WorkerEvent::IkvMounted {
+                                                                rel_path: label,
+                                                                tokens: st.stitched_tokens,
+                                                                stitch_ms: st.stitch_ms,
+                                                                disk_bytes: st.disk_bytes_read,
+                                                                from_tool: true,
+                                                            },
+                                                        );
+                                                        if stitch_end < t_end {
+                                                            pending_toks.extend_from_slice(
+                                                                &tokens[stitch_end..t_end],
+                                                            );
+                                                        }
+                                                        pending_toks.extend_from_slice(&trail_toks);
+                                                    }
+                                                    Err(e) => {
+                                                        if e.contains("exceed")
+                                                            || e.contains("context window full")
+                                                        {
+                                                            let _ =
+                                                                evt_tx.send(WorkerEvent::Error(e));
+                                                            failed = true;
+                                                            break;
+                                                        }
+                                                        // Graceful fallback to exact raw tokens on transient I/O error
+                                                        pending_toks.extend_from_slice(
+                                                            &tokens[t_start..t_end],
+                                                        );
+                                                        pending_toks.extend_from_slice(&trail_toks);
+                                                    }
+                                                }
+                                            } else {
+                                                pending_toks.extend_from_slice(&lead_toks);
+                                                pending_toks
+                                                    .extend_from_slice(&tokens[t_start..t_end]);
+                                                pending_toks.extend_from_slice(&trail_toks);
+                                            }
+                                        }
+                                    }
+                                }
+                                if failed {
+                                    break;
+                                }
+                                pending_toks.extend(tk.encode("<|end_message|>", true));
+                            }
                         }
                     }
                     if failed {
@@ -1511,7 +1913,7 @@ fn run_worker_thread(
         // ---------------------------------------------------------------------
         // Priority 2: Cooperative Preemptible Idle-Time Shadow Compilation
         // ---------------------------------------------------------------------
-        if cfg.no_shadow {
+        if shadow_disabled {
             emit_status(ShadowWorkerStatus::Disabled);
             match cmd_rx.recv_timeout(Duration::from_millis(80)) {
                 Ok(cmd) => {
@@ -1764,4 +2166,1009 @@ fn compile_single_file_foreground(
         );
     }
     Ok(out_path)
+}
+
+#[cfg(test)]
+mod gpu_verify_tests {
+    use super::*;
+    use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
+
+    fn softcap(x: f32, cap: f32) -> f32 {
+        if cap > 0.0 {
+            cap * (x / cap).tanh()
+        } else {
+            x
+        }
+    }
+
+    fn argmax(v: &[f32]) -> usize {
+        let mut best = 0usize;
+        let mut bv = f32::NEG_INFINITY;
+        for (i, &x) in v.iter().enumerate() {
+            if x > bv {
+                bv = x;
+                best = i;
+            }
+        }
+        best
+    }
+
+    fn logit_kl(p_logits: &[f32], q_logits: &[f32]) -> f64 {
+        assert_eq!(p_logits.len(), q_logits.len());
+        let mp = p_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let mq = q_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let mut zp = 0.0f64;
+        let mut zq = 0.0f64;
+        for (&a, &b) in p_logits.iter().zip(q_logits.iter()) {
+            zp += ((a as f64) - mp).exp();
+            zq += ((b as f64) - mq).exp();
+        }
+        let log_zp = mp + zp.ln();
+        let log_zq = mq + zq.ln();
+        let mut kl = 0.0f64;
+        for (&a, &b) in p_logits.iter().zip(q_logits.iter()) {
+            let lp = (a as f64) - log_zp;
+            let lq = (b as f64) - log_zq;
+            let p = lp.exp();
+            if p > 0.0 {
+                kl += p * (lp - lq);
+            }
+        }
+        kl.max(0.0)
+    }
+
+    fn decode_toks(tk: &Tokenizer, toks: &[u32]) -> String {
+        let mut bytes = Vec::new();
+        for &t in toks {
+            bytes.extend_from_slice(&tk.decode_bytes(t));
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn default_model_path() -> String {
+        if let Ok(p) = std::env::var("INK_MODEL") {
+            return p;
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        format!(
+            "{home}/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf"
+        )
+    }
+
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF and Apple Metal GPU (run single-process)"]
+    fn gpu_verify_fix1_pinned_and_fix2_chunk_topk() {
+        let model = default_model_path();
+        assert!(
+            std::path::Path::new(&model).exists(),
+            "model file not found at {model}"
+        );
+
+        let eng = Engine::load(&model, 49152);
+        let tk = Tokenizer::load(&eng.g);
+
+        // =========================================================================
+        // PART (A): 48-layer Logit KL of prefill_append_chunked (Fix #2 ON vs OFF)
+        //           against exact step_one AND exact FP16 Dense!
+        // =========================================================================
+        println!("\n================================================================================");
+        println!("  [PART A] 48-Layer Logit KL: prefill_append_chunked (use_topk=1 vs use_topk=0)");
+        println!("================================================================================");
+
+        let needle_head = concat!(
+            "<|message_system|><|content_text|>You are a precise technical assistant. ",
+            "Answer strictly using the provided records.<|end_message|>",
+            "<|message_user|><|content_text|>",
+            "CRITICAL ARCHIVE HEADER (Page 1):\n",
+            "ARCHIVE_RECORD_ALPHA: vault_key = \"QUARTZ-7741-ORION\"; ",
+            "checksum_port = 49213; cipher_suite = \"HELIOS-GCM-9\"; ",
+            "owner_node = \"cinder-west-04\".\n",
+            "ARCHIVE_RECORD_BETA: backup_key = \"AMBER-3092-VEGA\"; ",
+            "mirror_port = 51884; status = \"ACTIVE\".\n\n",
+            "--- Background Telemetry Logs ---\n"
+        );
+        let mut prefix_toks = tk.encode(needle_head, true);
+        let filler_topics = [
+            "hydrological gauge",
+            "cryogenic manifold",
+            "seismic array",
+            "photonic coupler",
+            "thermal baffle",
+            "orbital beacon",
+        ];
+        let mut log_idx = 0usize;
+        while prefix_toks.len() < 2688 {
+            let mut blk = String::new();
+            for _ in 0..6 {
+                let topic = filler_topics[log_idx % filler_topics.len()];
+                let val = 100.0 + ((log_idx * 41 + 17) % 800) as f64 * 0.11;
+                let code = 1000 + (log_idx * 613 + 97) % 8999;
+                blk.push_str(&format!(
+                    "Log #{log_idx:04}: Routine {topic} check nominal ({val:.2} units, code R-{code}); no anomalies observed.\n"
+                ));
+                log_idx += 1;
+            }
+            prefix_toks.extend(tk.encode(&blk, false));
+        }
+        prefix_toks.truncate(2688); // exact 42 pages x 64 tokens; nfar = (2688+1-1024)/64 = 26 > top_k=8
+
+        // Build a ~200-token chunk that directly queries & builds upon ARCHIVE_RECORD_ALPHA!
+        let append_text = concat!(
+            "\n--- End of Logs ---\n",
+            "Now perform a strict verification audit of ARCHIVE_RECORD_ALPHA from the top header. ",
+            "Do not confuse it with ARCHIVE_RECORD_BETA or any routine telemetry logs. ",
+            "Specifically verify the four exact fields of ARCHIVE_RECORD_ALPHA: ",
+            "1) vault_key, 2) checksum_port, 3) cipher_suite, and 4) owner_node. ",
+            "Repeat each field verbatim in one compact summary sentence with exact quotes and numbers. ",
+            "Double-check the digits of vault_key (the four digits between the hyphens) and checksum_port ",
+            "as well as the exact cipher_suite identifier and owner_node label from ARCHIVE_RECORD_ALPHA.",
+            "<|end_message|><|message_model|><|content_text|>",
+            "Verification of ARCHIVE_RECORD_ALPHA: vault_key = \""
+        );
+        let append_toks = tk.encode(append_text, true);
+        let n_prefix = prefix_toks.len();
+        let n_append = append_toks.len();
+        let eval_steps = 16usize;
+        let pt = 64usize;
+        let top_k_a = 8usize;
+        let nfar_a = (n_prefix + 1 - inkling::engine::EXT) / pt;
+        println!(
+            "  Prefix = {n_prefix} tok ({} pages, nfar={nfar_a}, top_k={top_k_a}) | Append chunk = {n_append} tok | Eval = {eval_steps} steps",
+            n_prefix / pt
+        );
+        assert!(
+            nfar_a > top_k_a,
+            "Part A must exercise full Stage 1+2 top-k selection (nfar={nfar_a} > top_k={top_k_a})"
+        );
+        assert!(n_append >= 64, "Append chunk should be >= 64 tokens (got {n_append})");
+
+        // 1. Exact FP16 Dense Engine: prefill prefix, snapshot at n_prefix, then prefill append + decode 16 steps
+        let prev_tail = eng.tail.get();
+        eng.tail.set(false);
+        eng.reset();
+        eng.reserve(n_prefix + n_append + eval_steps + 16, false);
+        eng.ensure_batch((n_prefix + n_append).min(eng.chunk));
+        eng.set_tokens(0, &prefix_toks);
+        let mut p0 = 0usize;
+        while p0 < n_prefix {
+            let t = (n_prefix - p0).min(eng.chunk);
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill(&cb, p0, t, false, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p0 += t;
+        }
+        let prefix_snap = eng.snapshot();
+
+        // Prefill append_toks on exact FP16 Dense Engine & collect 16 reference logits + tokens
+        eng.set_tokens(n_prefix, &append_toks);
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill(&cb, n_prefix, n_append, true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let mut dense_logits: Vec<Vec<f32>> = Vec::with_capacity(eval_steps);
+        let mut ref_toks: Vec<u32> = Vec::with_capacity(eval_steps);
+        let lg0: Vec<f32> = eng
+            .logits()
+            .iter()
+            .map(|&x| softcap(x, eng.softcap))
+            .collect();
+        let mut cur_tok = argmax(&lg0) as u32;
+        dense_logits.push(lg0);
+        ref_toks.push(cur_tok);
+        eng.release_batch();
+        for i in 1..eval_steps {
+            eng.set_tokens(n_prefix + n_append + i - 1, &[cur_tok]);
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, n_prefix + n_append + i - 1, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            let lg: Vec<f32> = eng
+                .logits()
+                .iter()
+                .map(|&x| softcap(x, eng.softcap))
+                .collect();
+            cur_tok = argmax(&lg) as u32;
+            dense_logits.push(lg);
+            ref_toks.push(cur_tok);
+        }
+        let dense_text = decode_toks(&tk, &ref_toks);
+        println!("  Dense FP16 ref (16 tok): {:?}", dense_text);
+
+        // Helper to run a Sparse path from prefix_snap
+        let run_sparse_path = |label: &str, mode: &str| -> (Vec<Vec<f32>>, Vec<u32>, String, f64) {
+            eng.restore(&prefix_snap);
+            let max_ctx_a = 4096usize;
+            let n_pages_a = max_ctx_a.div_ceil(pt) + 8;
+            let cfg = Kv256kConfig {
+                max_active_batch: 1,
+                max_ctx: max_ctx_a,
+                page_toks: pt,
+                kv_bits: 3,
+                top_k_pages: top_k_a,
+                use_centroids: true,
+                use_wht2_sketch: true,
+                use_tiered_swa: true,
+                swa_inner_fp16: false,
+                use_dc_mean: true,
+                duo: DuoHeadConfig::all_retrieval(),
+                max_mem_bytes: 1usize << 30,
+                sum_pool_pages: n_pages_a,
+                hot_full_pages: n_pages_a,
+                chunk_cap: 256,
+            };
+            let mut pool = Kv256kPool::try_new(&eng, cfg).expect("try_new Part A");
+            pool.calibrate_dc_mean_from_engine(n_prefix);
+            let mut sess = Kv256kSession::new(0);
+            pool.load_session_from_engine(&mut sess, n_prefix, 0)
+                .expect("load_session_from_engine");
+
+            let t_pf = Instant::now();
+            let bulk = &append_toks[..n_append - 1];
+            match mode {
+                "step_one" => {
+                    for &tk_id in bulk {
+                        pool.step_one(&mut sess, tk_id, false).expect("step_one");
+                    }
+                }
+                "chunk_topk_on" => {
+                    std::env::remove_var("INK_KV256K_NO_CHUNK_TOPK");
+                    pool.prefill_append_chunked(&mut sess, bulk, 256)
+                        .expect("prefill_append_chunked ON");
+                }
+                "chunk_topk_off" => {
+                    std::env::set_var("INK_KV256K_NO_CHUNK_TOPK", "1");
+                    let res = pool.prefill_append_chunked(&mut sess, bulk, 256);
+                    std::env::remove_var("INK_KV256K_NO_CHUNK_TOPK");
+                    res.expect("prefill_append_chunked OFF");
+                }
+                _ => unreachable!(),
+            }
+            let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+
+            // Teacher-forced logits on the exact same 16 steps (step 0 consumes append_toks[n_append-1])
+            let mut logits_out = Vec::with_capacity(eval_steps);
+            let mut greedy_toks = Vec::with_capacity(eval_steps);
+            for i in 0..eval_steps {
+                sess.next_tok = if i == 0 {
+                    append_toks[n_append - 1]
+                } else {
+                    ref_toks[i - 1]
+                };
+                let raw = pool
+                    .step_single_logits(&mut sess)
+                    .expect("step_single_logits");
+                let lg: Vec<f32> = raw.iter().map(|&x| softcap(x, eng.softcap)).collect();
+                greedy_toks.push(argmax(&lg) as u32);
+                logits_out.push(lg);
+            }
+            let txt = decode_toks(&tk, &greedy_toks);
+            println!("  {label:<26} (pf={pf_ms:6.1} ms) -> {:?}", txt);
+            (logits_out, greedy_toks, txt, pf_ms)
+        };
+
+        let (step1_lg, step1_toks, _, step1_ms) = run_sparse_path("Sparse step_one (ref)", "step_one");
+        let (on_lg, on_toks, _, on_ms) = run_sparse_path("Chunked TopK=ON (Fix #2)", "chunk_topk_on");
+        let (off_lg, off_toks, _, off_ms) = run_sparse_path("Chunked TopK=OFF (old)", "chunk_topk_off");
+
+        let summarize_kl = |name: &str, cand: &[Vec<f32>], cand_toks: &[u32], ref_lg: &[Vec<f32>], ref_t: &[u32]| -> (f64, f64, usize) {
+            let mut sum = 0.0f64;
+            let mut worst = 0.0f64;
+            let mut agree = 0usize;
+            for i in 0..eval_steps {
+                let kl = logit_kl(&ref_lg[i], &cand[i]);
+                sum += kl;
+                if kl > worst {
+                    worst = kl;
+                }
+                if cand_toks[i] == ref_t[i] {
+                    agree += 1;
+                }
+            }
+            let mean = sum / eval_steps as f64;
+            let kl0 = logit_kl(&ref_lg[0], &cand[0]);
+            println!(
+                "    {name:<34} | tok0 KL={kl0:.5} | mean KL={mean:.5} | worst KL={worst:.5} | argmax {agree}/{eval_steps}"
+            );
+            (mean, worst, agree)
+        };
+
+        println!("\n  --- KL vs Sparse step_one (exact per-token Top-K reference) ---");
+        let (on_vs_s1_mean, _, on_vs_s1_ag) =
+            summarize_kl("Chunked TopK=ON  vs step_one", &on_lg, &on_toks, &step1_lg, &step1_toks);
+        let (off_vs_s1_mean, _, off_vs_s1_ag) =
+            summarize_kl("Chunked TopK=OFF vs step_one", &off_lg, &off_toks, &step1_lg, &step1_toks);
+
+        println!("\n  --- KL vs Exact FP16 Dense Engine ---");
+        let _ = summarize_kl("Sparse  step_one vs Dense FP16", &step1_lg, &step1_toks, &dense_logits, &ref_toks);
+        let (on_vs_d_mean, _, on_vs_d_ag) =
+            summarize_kl("Chunked TopK=ON  vs Dense FP16", &on_lg, &on_toks, &dense_logits, &ref_toks);
+        let (off_vs_d_mean, _, _) =
+            summarize_kl("Chunked TopK=OFF vs Dense FP16", &off_lg, &off_toks, &dense_logits, &ref_toks);
+
+        println!(
+            "  Speedup: Chunked TopK=ON ({on_ms:.1} ms) vs step_one ({step1_ms:.1} ms) = {:.2}x (TopK=OFF {off_ms:.1} ms)",
+            step1_ms / on_ms.max(0.01)
+        );
+        assert!(
+            on_vs_s1_mean < off_vs_s1_mean,
+            "Expected Fix #2 Chunked TopK=ON mean KL ({on_vs_s1_mean:.5}) < TopK=OFF ({off_vs_s1_mean:.5}) vs step_one"
+        );
+        assert!(
+            on_vs_d_mean < off_vs_d_mean,
+            "Expected Fix #2 Chunked TopK=ON mean KL ({on_vs_d_mean:.5}) < TopK=OFF ({off_vs_d_mean:.5}) vs Dense FP16"
+        );
+        assert!(
+            on_vs_s1_ag >= off_vs_s1_ag && on_vs_s1_ag >= 12 && on_vs_d_ag >= 12,
+            "Expected strong argmax agreement with Fix #2 ON (vs step_one={on_vs_s1_ag}/16, vs Dense={on_vs_d_ag}/16)"
+        );
+
+        eng.tail.set(prev_tail);
+        eng.shrink_kv();
+
+        // =========================================================================
+        // PART (B): 4-File .ikv Multi-File Attribution Test (OLD vs Fix #1 + Fix #2)
+        // =========================================================================
+        println!("\n================================================================================");
+        println!("  [PART B] 4-File .ikv Attribution Verification (OLD vs Fix #1 + Fix #2)");
+        println!("================================================================================");
+
+        let sparse_ctx = 131_072usize;
+        let pt_fix = resolve_sparse_page_toks(sparse_ctx);
+        let top_k_fix = resolve_sparse_top_k(0, pt_fix);
+        assert_eq!(pt_fix, 64, "Fix #1: 128K context must use page_toks=64");
+        assert_eq!(top_k_fix, 128, "Fix #1: pt=64 auto top_k must be 128");
+
+        let sys_prompt = crate::harness::tools::build_system_prompt("inkling-ikv");
+        let sys_text = build_initial_system_text(&sys_prompt, 0.0, false);
+        let sys_toks = tk.encode(&sys_text, true);
+
+        let shadow_dir = PathBuf::from("/Users/eris/Documents/Programming/temp/sparse/.shadow-ikv");
+        let files_spec: [(&str, &str); 4] = [
+            ("src/harness.rs", "9ebf5dedfe8ca970.ikv"),
+            ("src/harness/tools.rs", "4f737f6c046555c1.ikv"),
+            ("src/harness/tui.rs", "db947cf5ba310769.ikv"),
+            ("src/harness/shadow.rs", "8f8f42aeff3a0ed7.ikv"),
+        ];
+        let mut temp_packed: Vec<PathBuf> = Vec::new();
+        let mut mount_paths: Vec<(&str, PathBuf)> = Vec::new();
+        for &(rel_path, ikv_name) in &files_spec {
+            let cand_path = shadow_dir.join(ikv_name);
+            let p = if cand_path.exists() {
+                cand_path
+            } else {
+                let src_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+                let text = std::fs::read_to_string(&src_path).expect("read fallback src");
+                let doc = crate::ikv::format_file_document(rel_path, &text);
+                let ftoks = tk.encode(&doc, false);
+                let h = crate::ikv::fnv1a_bytes(text.as_bytes());
+                let out_p = std::env::temp_dir().join(format!("inkling_verify_{ikv_name}"));
+                crate::ikv::pack_tokens_to_ikv(
+                    &eng,
+                    &tk,
+                    &ftoks,
+                    rel_path,
+                    h,
+                    &out_p.to_string_lossy(),
+                    3,
+                    true,
+                )
+                .expect("pack fallback ikv");
+                eng.shrink_kv();
+                temp_packed.push(out_p.clone());
+                out_p
+            };
+            mount_paths.push((rel_path, p));
+        }
+
+        // Realistic ~1,150-token `run_command` build/test log output to push ALL 4 mounted files
+        // completely past the 1,024-token local window via `prefill_append_chunked`!
+        let mut tool_noise = String::from(
+            "<|message_model|>run_command<|content_invoke_tool_json|>{\"command\": \"cargo test --offline -- --nocapture\"}<|end_message|><|content_model_end_sampling|>\
+             <|message_tool|>run_command<|content_text|>exit 0 (412 ms)\nRunning unit test suite telemetry:\n",
+        );
+        for i in 0..42 {
+            tool_noise.push_str(&format!(
+                "  test bench_case_{i:02} ... ok (0.0{:02}s, ops={}, crc=0x{:08x})\n",
+                i % 99,
+                1000 + i * 73,
+                (i as u32).wrapping_mul(0x9E37_79B9) ^ 0x51A7_2026
+            ));
+        }
+        tool_noise.push_str("test result: ok. 42 passed; 0 failed.\n<|end_message|>");
+        tool_noise.push_str(
+            "<|message_user|><|content_text|>Do NOT call any tools. Using ONLY the 4 files already read above, give 1 concise bullet per file stating its exact filename, what its top doc-comment describes, and 2 exact Rust type/const/function names defined at the top of that specific file:\n1. src/harness.rs\n2. src/harness/tools.rs\n3. src/harness/tui.rs\n4. src/harness/shadow.rs<|end_message|><|message_model|><|content_text|>",
+        );
+        let push_toks = tk.encode(&tool_noise, true);
+
+        let run_part_b = |label: &str, pt_b: usize, top_k_b: usize, enable_pins: bool, enable_chunk_topk: bool| -> String {
+            println!("\n  --- Running Part B [{label}]: pt={pt_b}, top_k={top_k_b}, pins={enable_pins}, chunk_topk={enable_chunk_topk} ---");
+            if enable_chunk_topk {
+                std::env::remove_var("INK_KV256K_NO_CHUNK_TOPK");
+            } else {
+                std::env::set_var("INK_KV256K_NO_CHUNK_TOPK", "1");
+            }
+
+            let n_pages_b = sparse_ctx.div_ceil(pt_b) + 8;
+            let hot_pages_b = n_pages_b.min(4096);
+            let pool_cfg_b = Kv256kConfig {
+                max_active_batch: 1,
+                max_ctx: sparse_ctx,
+                page_toks: pt_b,
+                kv_bits: 3,
+                top_k_pages: top_k_b,
+                use_centroids: true,
+                use_wht2_sketch: true,
+                use_tiered_swa: true,
+                swa_inner_fp16: false,
+                use_dc_mean: true,
+                duo: DuoHeadConfig::all_retrieval(),
+                max_mem_bytes: 3usize << 30,
+                sum_pool_pages: n_pages_b,
+                hot_full_pages: hot_pages_b,
+                chunk_cap: 256,
+            };
+            let mut pool_b = Kv256kPool::try_new(&eng, pool_cfg_b).expect("try_new Part B");
+            let mut sess_b = Kv256kSession::new(0);
+
+            // Prefill system prompt fresh on transient eng scratch (~150 ms) before calibrating K_DC_MEAN & loading
+            eng.tail.set(false);
+            eng.reset();
+            eng.reserve(sys_toks.len().max(64) + 64, false);
+            eng.ensure_batch(sys_toks.len().min(eng.chunk));
+            eng.set_tokens(0, &sys_toks);
+            let mut sp0 = 0usize;
+            while sp0 < sys_toks.len() {
+                let t = (sys_toks.len() - sp0).min(eng.chunk);
+                let cb = eng.gpu.cmd();
+                eng.encode_prefill(&cb, sp0, t, false, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+                sp0 += t;
+            }
+            eng.release_batch();
+            eng.tail.set(prev_tail);
+            pool_b.calibrate_dc_mean_from_engine(sys_toks.len());
+            pool_b
+                .load_session_from_engine(&mut sess_b, sys_toks.len(), 0)
+                .expect("load system into Part B");
+            eng.shrink_kv();
+
+            let max_pinned_b = sparse_max_pinned(&pool_b);
+            if enable_pins {
+                sess_b.pin_pos_range_capped(0, (2 * pt_b).min(sys_toks.len()), pt_b, max_pinned_b);
+                let tail_start = sys_toks.len().saturating_sub(2 * pt_b);
+                sess_b.pin_pos_range_capped(
+                    tail_start,
+                    sys_toks.len().saturating_sub(tail_start),
+                    pt_b,
+                    max_pinned_b,
+                );
+            }
+
+            // Initial user turn + Fix #1 user-turn pin
+            let user_turn_1 = "<|message_user|><|content_text|>Please read src/harness.rs, src/harness/tools.rs, src/harness/tui.rs, and src/harness/shadow.rs so we can inspect all four modules.<|end_message|>";
+            let u1_start = sess_b.pos;
+            let u1_toks = tk.encode(user_turn_1, true);
+            pool_b
+                .prefill_append_chunked(&mut sess_b, &u1_toks, 256)
+                .expect("prefill user turn 1");
+            if enable_pins {
+                sess_b.pin_pos_range_capped(u1_start, (2 * pt_b).min(u1_toks.len()), pt_b, max_pinned_b);
+            }
+
+            // Realistic Inkling native tool-call + mounted .ikv tool-result framing (two batches of 2 files, matching session transcript!)
+            for batch in mount_paths.chunks(2) {
+                let mut call_str = String::new();
+                for &(rel_path, _) in batch {
+                    call_str.push_str(&format!(
+                        "<|message_model|>read_file<|content_invoke_tool_json|>{{\"path\": \"{rel_path}\"}}<|end_message|>"
+                    ));
+                }
+                call_str.push_str("<|content_model_end_sampling|>");
+                let call_toks = tk.encode(&call_str, true);
+                pool_b
+                    .prefill_append_chunked(&mut sess_b, &call_toks, 256)
+                    .expect("prefill tool calls");
+
+                for (rel_path, mount_path) in batch {
+                    let head_toks = tk.encode("<|message_tool|>read_file<|content_text|>", true);
+                    for &tk_id in &head_toks {
+                        pool_b.step_one(&mut sess_b, tk_id, false).expect("tool head");
+                    }
+                    let cart = MountedIkv::open(&mount_path.to_string_lossy()).expect("open mounted ikv");
+                    cart.validate_for_engine(&eng).expect("validate ikv");
+                    let start_pos = sess_b.pos;
+                    let st = stitch_ikv_into_kv256k(&eng, &mut pool_b, &mut sess_b, &cart)
+                        .expect("stitch_ikv_into_kv256k");
+                    if enable_pins {
+                        let pin_start = start_pos.saturating_sub(16);
+                        let pin_len = (start_pos + 128).min(st.end_pos).saturating_sub(pin_start);
+                        sess_b.pin_pos_range_capped(pin_start, pin_len, pt_b, max_pinned_b);
+                    }
+                    println!(
+                        "    Mounted {:<22} | pos [{:>5}..{:>5}) ({:>5} tok, {:.1} ms) | pinned={}",
+                        rel_path,
+                        start_pos,
+                        st.end_pos,
+                        st.mounted_tokens,
+                        st.mount_decode_ms,
+                        sess_b.pinned_pages.len()
+                    );
+                    let end_toks = tk.encode("<|end_message|>", true);
+                    for &tk_id in &end_toks {
+                        pool_b.step_one(&mut sess_b, tk_id, false).expect("tool end");
+                    }
+                }
+            }
+
+            let files_end_pos = sess_b.pos;
+            let t_push = Instant::now();
+            pool_b
+                .prefill_append_chunked(&mut sess_b, &push_toks[..push_toks.len() - 1], 256)
+                .expect("prefill_append_chunked push");
+            let push_ms = t_push.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "    Pushed {} tok via prefill_append_chunked ({push_ms:.1} ms) -> pos={} (distance={} > EXT=1024, pinned={})",
+                push_toks.len(),
+                sess_b.pos + 1,
+                sess_b.pos + 1 - files_end_pos,
+                sess_b.pinned_pages.len()
+            );
+            assert!(
+                sess_b.pos + 1 - files_end_pos > inkling::engine::EXT,
+                "All 4 files must be pushed completely beyond the 1,024-token local window"
+            );
+
+            let mut gen_toks = Vec::new();
+            let mut tok = pool_b
+                .step_one(&mut sess_b, push_toks[push_toks.len() - 1], true)
+                .expect("first gen tok");
+            for _ in 0..512 {
+                if tok == tk.eos {
+                    break;
+                }
+                gen_toks.push(tok);
+                tok = pool_b.step_one(&mut sess_b, tok, true).expect("gen tok");
+            }
+            std::env::remove_var("INK_KV256K_NO_CHUNK_TOPK");
+            let answer = decode_toks(&tk, &gen_toks);
+            println!("  --- Response [{label}] ---\n{answer}\n  --- End Response [{label}] ---");
+            answer
+        };
+
+        let _old_answer = run_part_b("OLD (pt=128, topk=64, no-pins, no-chunk-topk)", 128, 64, false, false);
+        let fixed_answer = run_part_b("FIXED (pt=64, topk=128, Fix #1 pins + Fix #2 chunk-topk)", pt_fix, top_k_fix, true, true);
+
+        for p in temp_packed {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // Strict per-file attribution check on FIXED:
+        //   - Zero refusals ("not provided" / "not mounted" / "never actually read")
+        //   - Every one of the 4 files must be attributed with its own distinct real doc-comment/symbols!
+        let low = fixed_answer.to_lowercase();
+        let ok_harness = low.contains("src/harness.rs")
+            && (low.contains("cooperative gpu")
+                || low.contains("preemptible 256-token")
+                || low.contains("dual-token telemetry")
+                || low.contains("harnessopts")
+                || low.contains("run_harness")
+                || low.contains("resolve_tui_temp"));
+        let ok_tools = low.contains("src/harness/tools.rs")
+            && (low.contains("jsonvalue")
+                || low.contains("max_read_bytes")
+                || low.contains("parsedtoolcall")
+                || low.contains("exec_read_file")
+                || low.contains("exec_edit_file"));
+        let ok_tui = low.contains("src/harness/tui.rs")
+            && (low.contains("terminalguard")
+                || low.contains("keyevent")
+                || low.contains("linestyle")
+                || low.contains("transcriptline")
+                || low.contains("agentapp")
+                || low.contains("run_tui_loop")
+                || low.contains("run_plain_loop")
+                || low.contains("split-pane ansi tui"));
+        let ok_shadow = low.contains("src/harness/shadow.rs")
+            && (low.contains("shadowstate")
+                || low.contains("shadowentry")
+                || low.contains("shadowstats")
+                || low.contains("shadowstore")
+                || low.contains("tsv manifest"));
+        let no_refusal = !low.contains("not provided")
+            && !low.contains("not mounted")
+            && !low.contains("never actually read");
+
+        println!(
+            "  FIXED strict attribution checks: harness={ok_harness} | tools={ok_tools} | tui={ok_tui} | shadow={ok_shadow} | no_refusal={no_refusal}"
+        );
+        assert!(
+            ok_harness && ok_tools && ok_tui && ok_shadow && no_refusal,
+            "File-attribution collapse detected! harness={ok_harness}, tools={ok_tools}, tui={ok_tui}, shadow={ok_shadow}, no_refusal={no_refusal}\nAnswer:\n{fixed_answer}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini GGUF and Apple Metal GPU (run single-process)"]
+    fn gpu_verify_ikv_range_slicing_kl() {
+        use crate::harness::slice::{resolve_line_range, SliceSpec};
+        use crate::ikv::{
+            format_file_document, map_file_byte_span_to_ikv_tokens, pack_tokens_to_ikv,
+            stitch_ikv_slice_dense, stitch_ikv_slice_kv256k, KV_FMT_WHT_K3V2,
+        };
+
+        let model = default_model_path();
+        assert!(
+            std::path::Path::new(&model).exists(),
+            "model file not found at {model}"
+        );
+
+        let eng = Engine::load(&model, 49152);
+        let tk = Tokenizer::load(&eng.g);
+
+        let rel_path = "src/harness/tui.rs";
+        let abs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+        let file_text = std::fs::read_to_string(&abs_path).expect("read src/harness/tui.rs");
+        let doc = format_file_document(rel_path, &file_text);
+        let file_toks = tk.encode(&doc, false);
+
+        let tmp_ikv = std::env::temp_dir().join(format!(
+            "inkling_verify_range_slice_{}.ikv",
+            std::process::id()
+        ));
+        let tmp_ikv_str = tmp_ikv.to_string_lossy().to_string();
+        let pack_m = pack_tokens_to_ikv(
+            &eng,
+            &tk,
+            &file_toks,
+            rel_path,
+            crate::ikv::fnv1a_bytes(doc.as_bytes()),
+            &tmp_ikv_str,
+            KV_FMT_WHT_K3V2,
+            true,
+        )
+        .expect("pack tui.rs .ikv");
+        eng.shrink_kv();
+
+        let cart = MountedIkv::open(&tmp_ikv_str).expect("open packed tui.rs .ikv");
+        cart.validate_for_engine(&eng).expect("validate .ikv");
+        let all_cart_toks = cart.read_all_tokens().expect("read cart tokens");
+        println!(
+            "\n================================================================================"
+        );
+        println!(
+            "  HYBRID `.ikv` RANGE-SLICING KL & SPEEDUP VERIFICATION ({rel_path}: {} tok, {:.2} MiB)",
+            pack_m.n_tokens,
+            pack_m.ikv_file_bytes as f64 / 1048576.0
+        );
+        println!(
+            "================================================================================"
+        );
+
+        let sys_toks = tk.encode(
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+             <|message_system|><|content_text|>You are a precise Rust code analyzer.<|end_message|>\
+             <|message_user|><|content_text|>Inspect this slice of src/harness/tui.rs:<|end_message|>\
+             <|message_tool|>run_command<|content_text|>[exit: exit 0, elapsed: 0 ms]\n",
+            true,
+        );
+        let eval_steps = 16usize;
+
+        let make_sparse_pool = |max_ctx_s: usize| -> Kv256kPool<'_> {
+            let pt = 64usize;
+            let n_pages = max_ctx_s.div_ceil(pt) + 8;
+            let cfg = Kv256kConfig {
+                max_active_batch: 1,
+                max_ctx: max_ctx_s,
+                page_toks: pt,
+                kv_bits: 4,
+                top_k_pages: 128,
+                use_centroids: true,
+                use_wht2_sketch: true,
+                use_tiered_swa: true,
+                swa_inner_fp16: false,
+                use_dc_mean: true,
+                duo: DuoHeadConfig::all_retrieval(),
+                max_mem_bytes: 2usize << 30,
+                sum_pool_pages: n_pages,
+                hot_full_pages: n_pages,
+                chunk_cap: 256,
+            };
+            Kv256kPool::try_new(&eng, cfg).expect("try_new Kv256kPool")
+        };
+
+        let eval_dense = |prompt_before: &[u32],
+                          slice_mode: Option<(usize, usize, bool, &[u32])>,
+                          q_toks: &[u32],
+                          ref_toks: Option<&[u32]>|
+         -> (Vec<Vec<f32>>, Vec<u32>, f64) {
+            let prev_tail = eng.tail.get();
+            eng.tail.set(false);
+            eng.reset();
+            let slice_len = slice_mode
+                .map(|(a, b, _, tail)| (b - a) + tail.len())
+                .unwrap_or(0);
+            let total = prompt_before.len() + slice_len + q_toks.len() + eval_steps + 32;
+            eng.reserve(total, false);
+
+            let t0 = Instant::now();
+            crate::ikv::prefill_chunks(&eng, prompt_before, 0, false);
+            let mut pos = prompt_before.len();
+            if let Some((ts, te, load_eof, tail_pf)) = slice_mode {
+                let st = stitch_ikv_slice_dense(&eng, &cart, pos, ts, te, load_eof)
+                    .expect("stitch_ikv_slice_dense");
+                pos = st.end_pos;
+                if !tail_pf.is_empty() {
+                    crate::ikv::prefill_chunks(&eng, tail_pf, pos, false);
+                    pos += tail_pf.len();
+                }
+            }
+            crate::ikv::prefill_chunks(&eng, q_toks, pos, true);
+            pos += q_toks.len();
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut logits_out = Vec::with_capacity(eval_steps);
+            let mut greedy_out = Vec::with_capacity(eval_steps);
+            for step in 0..eval_steps {
+                if step > 0 {
+                    let feed = ref_toks.map(|r| r[step - 1]).unwrap_or(greedy_out[step - 1]);
+                    eng.set_tokens(pos + step - 1, &[feed]);
+                    let cb = eng.gpu.cmd();
+                    eng.encode_step(&cb, pos + step - 1, true, false);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                }
+                let lg: Vec<f32> = eng
+                    .logits()
+                    .iter()
+                    .map(|&x| softcap(x, eng.softcap))
+                    .collect();
+                greedy_out.push(argmax(&lg) as u32);
+                logits_out.push(lg);
+            }
+            eng.release_batch();
+            eng.tail.set(prev_tail);
+            (logits_out, greedy_out, ttft_ms)
+        };
+
+        let eval_sparse = |sys_len_t: &[u32],
+                           slice_mode: (usize, usize, bool, &[u32]),
+                           q_toks: &[u32],
+                           ref_toks: &[u32]|
+         -> (Vec<Vec<f32>>, Vec<u32>, f64) {
+            let (ts, te, load_eof, tail_pf) = slice_mode;
+            let mut pool = make_sparse_pool(16384);
+            let mut sess = Kv256kSession::new(0);
+
+            // Init sys prompt on transient eng scratch -> calibrate & load into Kv256kPool
+            let prev_tail = eng.tail.get();
+            eng.tail.set(false);
+            eng.reset();
+            eng.reserve(sys_len_t.len().max(64) + 64, false);
+            crate::ikv::prefill_chunks(&eng, sys_len_t, 0, false);
+            eng.release_batch();
+            eng.tail.set(prev_tail);
+            pool.calibrate_dc_mean_from_engine(sys_len_t.len());
+            pool.load_session_from_engine(&mut sess, sys_len_t.len(), 0)
+                .expect("load sys sparse");
+            eng.shrink_kv();
+
+            let t0 = Instant::now();
+            let _st = stitch_ikv_slice_kv256k(&eng, &mut pool, &mut sess, &cart, ts, te, load_eof)
+                .expect("stitch_ikv_slice_kv256k");
+            if !tail_pf.is_empty() {
+                pool.prefill_append_chunked(&mut sess, tail_pf, 256)
+                    .expect("sparse tail prefill");
+            }
+            if q_toks.len() > 1 {
+                pool.prefill_append_chunked(&mut sess, &q_toks[..q_toks.len() - 1], 256)
+                    .expect("sparse q prefill");
+            }
+            let mut logits_out = Vec::with_capacity(eval_steps);
+            let mut greedy_out = Vec::with_capacity(eval_steps);
+            for step in 0..eval_steps {
+                sess.next_tok = if step == 0 {
+                    q_toks[q_toks.len() - 1]
+                } else {
+                    ref_toks[step - 1]
+                };
+                let raw = pool
+                    .step_single_logits(&mut sess)
+                    .expect("sparse step_single_logits");
+                let lg: Vec<f32> = raw.iter().map(|&x| softcap(x, eng.softcap)).collect();
+                greedy_out.push(argmax(&lg) as u32);
+                logits_out.push(lg);
+            }
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+            (logits_out, greedy_out, ttft_ms)
+        };
+
+        let report_kl = |tag: &str,
+                         cand_lg: &[Vec<f32>],
+                         cand_t: &[u32],
+                         ref_lg: &[Vec<f32>],
+                         ref_t: &[u32],
+                         ms: f64,
+                         gt_ms: f64|
+         -> (f64, usize) {
+            let mut sum = 0.0f64;
+            let mut worst = 0.0f64;
+            let mut worst_i = 0usize;
+            let mut agree = 0usize;
+            let mut kls = Vec::with_capacity(eval_steps);
+            for i in 0..eval_steps {
+                let kl = logit_kl(&ref_lg[i], &cand_lg[i]);
+                kls.push(kl);
+                sum += kl;
+                if kl > worst {
+                    worst = kl;
+                    worst_i = i;
+                }
+                if cand_t[i] == ref_t[i] {
+                    agree += 1;
+                }
+            }
+            let mean = sum / eval_steps as f64;
+            let txt = decode_toks(&tk, cand_t);
+            println!(
+                "  {tag:<36} | {:>6.1} ms ({:>5.2}x) | mean KL={mean:.5} | worst KL={worst:.5} (@{worst_i}) | argmax {agree}/{eval_steps} | {:?}",
+                ms,
+                gt_ms / ms.max(0.05),
+                txt
+            );
+            (mean, agree)
+        };
+
+        // -------------------------------------------------------------------------
+        // TEST 1: Hybrid Mid-File Slice (`sed -n '560,1000p' src/harness/tui.rs`)
+        //         Query specifically tests recall of symbols STRICTLY inside the
+        //         stitched 4,078-token prefix (lines 561..830, >1,024 tok before EOF)!
+        // -------------------------------------------------------------------------
+        let (_s1, _e1, b0, b1) = resolve_line_range(
+            &file_text,
+            &SliceSpec::LineRange {
+                start: 560,
+                end: Some(1000),
+            },
+        )
+        .expect("resolve 560..=1000");
+        let mapped_mid = map_file_byte_span_to_ikv_tokens(&cart, &tk, rel_path, &file_text, b0, b1)
+            .expect("map mid slice");
+        let mid_len = mapped_mid.t_end - mapped_mid.t_start;
+        assert!(
+            mid_len > EXT + 128,
+            "mid-file slice must exceed EXT+128 tokens for hybrid split (got {mid_len})"
+        );
+        let mid_split = mapped_mid.t_end - EXT;
+        // Ask specifically about `drain_worker_events` & `advance_tool_queue` (lines 561 & 809,
+        // both strictly inside the stitched prefix, far before the 1,024-tok prefilled tail!)
+        let mid_q = tk.encode(
+            "<|end_message|><|message_user|><|content_text|>From the slice above, what is the exact name and return type of the method that loops on `self.worker.evt_rx.try_recv()`, and what method name pops `self.pending_tools.pop_front()`? Reply in one short sentence.<|end_message|><|message_model|><|content_text|>",
+            true,
+        );
+        let mut mid_gt_prefix = sys_toks.clone();
+        mid_gt_prefix.extend_from_slice(&all_cart_toks[mapped_mid.t_start..mapped_mid.t_end]);
+
+        println!(
+            "\n[TEST 1] Hybrid Mid-File Slice `sed -n '560,1000p' {rel_path}` ({mid_len} tok: stitch {} + prefill {EXT}):",
+            mid_split - mapped_mid.t_start
+        );
+        let (mid_gt_lg, mid_gt_t, mid_gt_ms) = eval_dense(&mid_gt_prefix, None, &mid_q, None);
+        println!(
+            "  Dense Raw Prefill GT                 | {mid_gt_ms:>6.1} ms ( 1.00x) | ref={:?}",
+            decode_toks(&tk, &mid_gt_t)
+        );
+        let (mid_d_lg, mid_d_t, mid_d_ms) = eval_dense(
+            &sys_toks,
+            Some((
+                mapped_mid.t_start,
+                mid_split,
+                false,
+                &all_cart_toks[mid_split..mapped_mid.t_end],
+            )),
+            &mid_q,
+            Some(&mid_gt_t),
+        );
+        let (mid_d_kl, mid_d_ag) = report_kl(
+            "Dense Hybrid .ikv Slice",
+            &mid_d_lg,
+            &mid_d_t,
+            &mid_gt_lg,
+            &mid_gt_t,
+            mid_d_ms,
+            mid_gt_ms,
+        );
+        let (mid_s_lg, mid_s_t, mid_s_ms) = eval_sparse(
+            &sys_toks,
+            (
+                mapped_mid.t_start,
+                mid_split,
+                false,
+                &all_cart_toks[mid_split..mapped_mid.t_end],
+            ),
+            &mid_q,
+            &mid_gt_t,
+        );
+        let (mid_s_kl, mid_s_ag) = report_kl(
+            "Sparse Kv256k Hybrid .ikv Slice",
+            &mid_s_lg,
+            &mid_s_t,
+            &mid_gt_lg,
+            &mid_gt_t,
+            mid_s_ms,
+            mid_gt_ms,
+        );
+
+        // -------------------------------------------------------------------------
+        // TEST 2: EOF Tail Slice (`tail -n 450 src/harness/tui.rs`) — 0-Prefill!
+        // -------------------------------------------------------------------------
+        let (_s2, _e2, tb0, tb1) =
+            resolve_line_range(&file_text, &SliceSpec::TailLines(450)).expect("resolve tail 450");
+        let mapped_eof =
+            map_file_byte_span_to_ikv_tokens(&cart, &tk, rel_path, &file_text, tb0, tb1)
+                .expect("map eof slice");
+        let eof_t_start = mapped_eof.t_start;
+        let eof_t_end = cart.n_tokens();
+        let eof_len = eof_t_end - eof_t_start;
+        assert!(
+            eof_len >= EXT,
+            "EOF tail slice must be >= EXT tokens (got {eof_len})"
+        );
+        let eof_q = tk.encode(
+            "<|end_message|><|message_user|><|content_text|>Name the two public loop functions defined near the end of src/harness/tui.rs above.<|end_message|><|message_model|><|content_text|>",
+            true,
+        );
+        let mut eof_gt_prefix = sys_toks.clone();
+        eof_gt_prefix.extend_from_slice(&all_cart_toks[eof_t_start..eof_t_end]);
+
+        println!(
+            "\n[TEST 2] EOF Tail Slice `tail -n 450 {rel_path}` ({eof_len} tok: 100% stitched, 0 tok prefilled!):"
+        );
+        let (eof_gt_lg, eof_gt_t, eof_gt_ms) = eval_dense(&eof_gt_prefix, None, &eof_q, None);
+        println!(
+            "  Dense Raw Prefill GT                 | {eof_gt_ms:>6.1} ms ( 1.00x) | ref={:?}",
+            decode_toks(&tk, &eof_gt_t)
+        );
+        let (eof_d_lg, eof_d_t, eof_d_ms) = eval_dense(
+            &sys_toks,
+            Some((eof_t_start, eof_t_end, true, &[])),
+            &eof_q,
+            Some(&eof_gt_t),
+        );
+        let (eof_d_kl, eof_d_ag) = report_kl(
+            "Dense EOF .ikv Slice (0-prefill)",
+            &eof_d_lg,
+            &eof_d_t,
+            &eof_gt_lg,
+            &eof_gt_t,
+            eof_d_ms,
+            eof_gt_ms,
+        );
+        let (eof_s_lg, eof_s_t, eof_s_ms) = eval_sparse(
+            &sys_toks,
+            (eof_t_start, eof_t_end, true, &[]),
+            &eof_q,
+            &eof_gt_t,
+        );
+        let (eof_s_kl, eof_s_ag) = report_kl(
+            "Sparse EOF .ikv Slice (0-prefill)",
+            &eof_s_lg,
+            &eof_s_t,
+            &eof_gt_lg,
+            &eof_gt_t,
+            eof_s_ms,
+            eof_gt_ms,
+        );
+
+        let _ = std::fs::remove_file(&tmp_ikv);
+        assert!(
+            mid_d_kl < 0.25 && mid_s_kl < 0.35 && mid_d_ag >= 12 && mid_s_ag >= 11,
+            "Mid-file hybrid slice KL/argmax check failed"
+        );
+        assert!(
+            eof_d_kl < 0.25 && eof_s_kl < 0.35 && eof_d_ag >= 12 && eof_s_ag >= 11,
+            "EOF tail slice KL/argmax check failed"
+        );
+    }
 }

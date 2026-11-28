@@ -16,7 +16,7 @@ usage:
   inkling-ikv inspect <file.ikv> [more.ikv...]
   inkling-ikv check [-n 32] [-m MODEL] [-c 8192]
   inkling-ikv task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
-  inkling-ikv tui [--dir PATH] [--shadow PATH] [--sparse|--dense] [--top-k 64] [--kv-bits 3|4|16] [--effort 0.1] [--temp 1.0] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
+  inkling-ikv tui [--dir PATH] [--shadow PATH] [--sparse|--dense] [--top-k 0] [--kv-bits 3|4|16] [--pool-bits 3|4] [--effort 0.1] [--temp 1.0] [--notools] [--no-ikv] [--no-slice-ikv] [--sandbox|--no-sandbox] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
   inkling-ikv harness [same options as tui]
 
 commands:
@@ -33,10 +33,16 @@ options:
   -o, --out PATH         output .ikv cartridge path (pack)
   --dir PATH             workspace root directory for tui/harness (default: .)
   --shadow PATH          shadow .ikv directory for tui/harness (default: <dir>/.shadow-ikv)
-  --strict-edits-only    prompt for read_file/list_files/search_files too (tui/harness)
+  --notools              read-only mode: allow ONLY list_files and read_file (no search/edit/write/delete/shell)
+  --no-ikv               disable all .ikv caching, background packing & mounting (raw text prefill only)
+  --no-slice-ikv         disable .ikv range-slicing for sed/head/tail/cat & large ranged read_file (keep whole-file .ikv)
+  --sandbox              run shell commands in macOS Seatbelt jail (workdir-only, no-net; default ON on macOS)
+  --no-sandbox           disable OS sandbox & require interactive approval for shell commands
+  --strict-edits-only    prompt for read_file/list_files/search_files & delete_file too (tui/harness)
   --no-shadow            disable idle background .shadow-ikv/ compilation (tui/harness)
   --plain                use line-based non-TUI REPL fallback (tui/harness)
-  --kv-bits 3|4|16       KV codec: 3 = WHT_K3V2 (default, 6.1x), 4 = WHT_KV4 (3.9x), 16 = exact FP16
+  --kv-bits 3|4|16       on-disk .ikv KV codec: 3 = WHT_K3V2 (default, 6.1x), 4 = WHT_KV4 (3.9x), 16 = exact FP16
+  --pool-bits 3|4        in-RAM Kv256k-Sparse pool codec: 4 = WHT_KV4 (default, prevents K3V2 double-quant!), 3 = WHT_K3V2
   --ikv PATH[,PATH...]   comma-separated (or repeatable) .ikv cartridges to mount & stitch (read)
   -p, --prompt TEXT      question / prompt suffix (read)
   -f, --file PATH        read prompt text from a file (read)
@@ -48,7 +54,7 @@ options:
   --greedy               same as --temp 0
   --sparse               use Kv256k-Sparse backend (default in tui: 256K ctx, WHT-K3V2 + WHT-2bit-sketch + Tiered-SWA)
   --dense                use legacy Dense FP16 KV backend in tui (32K default ctx)
-  --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%; tui: 64)
+  --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%; tui: 0 = auto [128@64-tok / 64@128-tok])
   --effort F             thinking effort level (task-bench: 0.0; tui/harness: 0.1)
   --json PATH            JSON report path for task-bench (default /tmp/inkling_task_bench_results.json)
   --with-kv4             also evaluate WHT-KV4 .ikv mode in task-bench
@@ -64,6 +70,7 @@ struct Opts {
     in_path: String,
     out_path: String,
     kv_bits: u32,
+    pool_bits: u32,
     ikv_files: Vec<String>,
     prompt: String,
     prompt_set: bool,
@@ -82,6 +89,10 @@ struct Opts {
     dir: String,
     shadow_dir: Option<String>,
     strict_edits_only: bool,
+    sandbox: bool,
+    no_tools: bool,
+    no_ikv: bool,
+    no_slice_ikv: bool,
     no_shadow: bool,
     plain: bool,
     sparse: bool,
@@ -108,6 +119,7 @@ fn parse() -> (String, Opts) {
         in_path: String::new(),
         out_path: String::new(),
         kv_bits: 3,
+        pool_bits: 4,
         ikv_files: Vec::new(),
         prompt: String::new(),
         prompt_set: false,
@@ -126,6 +138,10 @@ fn parse() -> (String, Opts) {
         dir: ".".to_string(),
         shadow_dir: None,
         strict_edits_only: false,
+        sandbox: harness::sandbox::sandbox_exec_available(),
+        no_tools: false,
+        no_ikv: false,
+        no_slice_ikv: false,
         no_shadow: false,
         plain: false,
         sparse: true,
@@ -162,6 +178,12 @@ fn parse() -> (String, Opts) {
             "--kv-bits" => {
                 o.kv_bits = val(&a).parse().unwrap_or_else(|_| {
                     eprintln!("error: invalid integer for --kv-bits");
+                    std::process::exit(2);
+                });
+            }
+            "--pool-bits" => {
+                o.pool_bits = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid integer for --pool-bits");
                     std::process::exit(2);
                 });
             }
@@ -233,6 +255,11 @@ fn parse() -> (String, Opts) {
             "--with-kv4" => o.with_kv4 = true,
             "--dir" => o.dir = val(&a),
             "--shadow" => o.shadow_dir = Some(val(&a)),
+            "--notools" | "--no-tools" => o.no_tools = true,
+            "--no-ikv" | "--noikv" => o.no_ikv = true,
+            "--no-slice-ikv" | "--noslice" => o.no_slice_ikv = true,
+            "--sandbox" => o.sandbox = true,
+            "--no-sandbox" => o.sandbox = false,
             "--strict-edits-only" => o.strict_edits_only = true,
             "--no-shadow" => o.no_shadow = true,
             "--plain" => o.plain = true,
@@ -347,7 +374,6 @@ fn main() {
             let max_new = if o.n_set { o.n } else { 8192 };
             let effort = if o.effort_set { o.effort } else { 0.1 };
             let temp = harness::resolve_tui_temp(o.temp, o.temp_set);
-            let top_k = if o.top_k > 0 { o.top_k } else { 64 };
             let workdir = if o.dir != "." {
                 o.dir
             } else if let Some(first) = o.positional.first() {
@@ -363,14 +389,19 @@ fn main() {
                 ctx_set: o.ctx_set,
                 max_new,
                 kv_bits: o.kv_bits,
+                pool_bits: o.pool_bits,
                 effort,
                 temp,
                 top_p: o.top_p,
                 strict_edits_only: o.strict_edits_only,
+                sandbox: o.sandbox,
+                no_tools: o.no_tools,
+                no_ikv: o.no_ikv,
+                no_slice_ikv: o.no_slice_ikv,
                 no_shadow: o.no_shadow,
                 plain: o.plain,
                 sparse: o.sparse,
-                top_k_pages: top_k,
+                top_k_pages: o.top_k,
             };
             harness::run_harness(h_opts);
         }

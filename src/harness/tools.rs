@@ -3,11 +3,12 @@
 //! `write_file`, `delete_file`, `run_command`).
 
 use crate::harness::permissions::ToolAction;
+use crate::harness::sandbox::{wrap_shell_command, SandboxConfig};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const MAX_READ_BYTES: usize = 64 * 1024;
+pub const MAX_READ_BYTES: usize = 64 * 1024;
 const MAX_LIST_ENTRIES: usize = 250;
 const MAX_SEARCH_MATCHES: usize = 80;
 const MAX_CMD_OUTPUT_BYTES: usize = 16 * 1024;
@@ -584,6 +585,28 @@ pub fn build_system_prompt(workdir_name: &str) -> String {
     )
 }
 
+/// Read-only `tool_declare` JSON payload for `--notools` mode: declares ONLY `list_files` and
+/// `read_file` (no search, edit, write, delete, or shell tools).
+pub fn build_tool_declare_json_read_only() -> &'static str {
+    concat!(
+        "[",
+        "{\"description\":\"List files and subdirectories in a directory.\",\"name\":\"list_files\",\"parameters\":{\"properties\":{\"max_depth\":{\"description\":\"Maximum recursion depth (default 6)\",\"type\":\"integer\"},\"path\":{\"description\":\"Directory path relative to workspace (default '.')\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"},",
+        "{\"description\":\"Read a file (prefer whole-file reads; cached .ikv files mount in milliseconds).\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"end_line\":{\"description\":\"Optional 1-based inclusive end line\",\"type\":\"integer\"},\"path\":{\"description\":\"File path to read\",\"type\":\"string\"},\"start_line\":{\"description\":\"Optional 1-based inclusive start line\",\"type\":\"integer\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"}",
+        "]"
+    )
+}
+
+pub fn build_system_prompt_read_only(workdir_name: &str) -> String {
+    format!(
+        "You are Inkling, a precise local document assistant operating in read-only mode on `{workdir_name}`.\n\
+         Rules:\n\
+         - Only `list_files` and `read_file` are available (no search, edit, write, delete, or shell tools).\n\
+         - Prefer `read_file` on whole files without line ranges when possible (cached .ikv files mount directly into KV memory in milliseconds).\n\
+         - Always wait for tool results before making claims about file contents.\n\
+         - When finished, reply concisely to the user."
+    )
+}
+
 // =============================================================================
 // Tool Execution Implementations
 // =============================================================================
@@ -795,10 +818,20 @@ pub fn exec_search_files(root: &Path, workdir: &Path, pattern: &str) -> Result<S
     }
 }
 
+#[allow(dead_code)]
 pub fn exec_read_file_text(
     path: &Path,
     start_line: Option<usize>,
     end_line: Option<usize>,
+) -> Result<String, String> {
+    exec_read_file_text_with_cap(path, start_line, end_line, MAX_READ_BYTES)
+}
+
+pub fn exec_read_file_text_with_cap(
+    path: &Path,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    max_bytes: usize,
 ) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     if bytes[..bytes.len().min(8192)].contains(&0) {
@@ -818,21 +851,21 @@ pub fn exec_read_file_text(
         let mut out = String::new();
         for (i, line) in lines[s - 1..e].iter().enumerate() {
             out.push_str(&format!("{:>5} | {line}\n", s + i));
-            if out.len() >= MAX_READ_BYTES {
+            if out.len() >= max_bytes {
                 out.push_str("... (truncated)\n");
                 break;
             }
         }
         Ok(out)
-    } else if text.len() > MAX_READ_BYTES {
-        let mut cut = MAX_READ_BYTES;
+    } else if text.len() > max_bytes {
+        let mut cut = max_bytes;
         while cut > 0 && !text.is_char_boundary(cut) {
             cut -= 1;
         }
         Ok(format!(
             "{}\n... (truncated at {} KiB of {} KiB; pass start_line/end_line for more)",
             &text[..cut],
-            MAX_READ_BYTES / 1024,
+            max_bytes / 1024,
             text.len() / 1024
         ))
     } else {
@@ -915,12 +948,79 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     })
 }
 
+#[allow(dead_code)]
 pub fn exec_run_command(workdir: &Path, command: &str, timeout_secs: u64) -> Result<CmdOutput, String> {
+    exec_run_command_with_sandbox(workdir, command, timeout_secs, None)
+}
+
+/// Build a child-shell `PATH` that preserves the inherited `PATH` and appends standard local
+/// toolchain directories (`~/.cargo/bin`, `~/.rustup/toolchains/.../bin`, `/opt/homebrew/bin`,
+/// `/usr/local/bin`) whenever they exist on disk, so non-login `/bin/sh -c` commands find
+/// `cargo`, `rustc`, `python3`, etc. immediately without searching the filesystem.
+pub fn build_enriched_shell_path() -> String {
+    let existing = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = existing
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    let mut add_if_dir = |dir: PathBuf| {
+        if dir.is_dir() {
+            let s = dir.to_string_lossy().to_string();
+            if !parts.iter().any(|p| p == &s) {
+                parts.push(s);
+            }
+        }
+    };
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(&home);
+        add_if_dir(h.join(".cargo/bin"));
+        // Prefer stable toolchain bin before nightly if multiple exist
+        let tc_root = h.join(".rustup/toolchains");
+        if let Ok(rd) = std::fs::read_dir(&tc_root) {
+            let mut dirs: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort_by(|a, b| {
+                let a_name = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let b_name = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let a_pri = if a_name.starts_with("stable") { 0 } else { 1 };
+                let b_pri = if b_name.starts_with("stable") { 0 } else { 1 };
+                (a_pri, a_name).cmp(&(b_pri, b_name))
+            });
+            for d in dirs {
+                add_if_dir(d.join("bin"));
+            }
+        }
+        add_if_dir(h.join(".local/bin"));
+    }
+    add_if_dir(PathBuf::from("/opt/homebrew/bin"));
+    add_if_dir(PathBuf::from("/opt/homebrew/opt/rustup/bin"));
+    add_if_dir(PathBuf::from("/usr/local/bin"));
+    parts.join(":")
+}
+
+pub fn exec_run_command_with_sandbox(
+    workdir: &Path,
+    command: &str,
+    timeout_secs: u64,
+    sandbox: Option<&SandboxConfig>,
+) -> Result<CmdOutput, String> {
     let t0 = Instant::now();
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(workdir)
+    let mut cmd = match sandbox {
+        Some(cfg) => wrap_shell_command(command, cfg),
+        None => {
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(command).current_dir(workdir);
+            c
+        }
+    };
+    let enriched_path = build_enriched_shell_path();
+    if !enriched_path.is_empty() {
+        cmd.env("PATH", enriched_path);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

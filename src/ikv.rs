@@ -938,13 +938,32 @@ impl MountedIkv {
     /// Read the first `count` raw token IDs (`count <= n_tokens`) directly from the cartridge.
     pub fn read_tokens_prefix(&self, count: usize) -> Result<Vec<u32>, String> {
         let n = count.min(self.n_tokens());
+        self.read_tokens_range(0, n)
+    }
+
+    /// Read all `n_tokens` raw token IDs from the cartridge.
+    pub fn read_all_tokens(&self) -> Result<Vec<u32>, String> {
+        self.read_tokens_range(0, self.n_tokens())
+    }
+
+    /// Read raw token IDs for range `[t_start .. t_end)` directly via `pread`.
+    pub fn read_tokens_range(&self, t_start: usize, t_end: usize) -> Result<Vec<u32>, String> {
+        let n_toks = self.n_tokens();
+        if t_start > t_end || t_end > n_toks {
+            return Err(format!(
+                "token range [{t_start}..{t_end}) out of bounds for {} ({n_toks} tok)",
+                self.path
+            ));
+        }
+        let n = t_end - t_start;
         if n == 0 {
             return Ok(Vec::new());
         }
         let mut raw = vec![0u8; n * 4];
+        let off = self.header.tokens_off + (t_start as u64) * 4;
         self.file
-            .read_exact_at(&mut raw, self.header.tokens_off)
-            .map_err(|e| format!("read tokens {}: {e}", self.path))?;
+            .read_exact_at(&mut raw, off)
+            .map_err(|e| format!("read tokens [{t_start}..{t_end}) {}: {e}", self.path))?;
         let mut toks = Vec::with_capacity(n);
         for chunk in raw.chunks_exact(4) {
             toks.push(u32::from_le_bytes(chunk.try_into().unwrap()));
@@ -1009,48 +1028,50 @@ impl MountedIkv {
         scored
     }
 
-    /// Stream-decode Full-attention pages for local tokens `[skip_first .. n_tokens)` directly into
-    /// `eng.kv_full[dst_pos0 + skip_first .. dst_pos0 + n_tokens]` using bounded RAM (`<= 32 MiB`) and 8 threads.
-    pub fn mount_full_into_engine(
+    /// Core parallel page-range Full-KV decoder supporting all 3 codecs (`FP16`, `WHT_KV4`, `WHT_K3V2`).
+    /// Reads ONLY overlapping 64-token pages `p_lo = t_start / 64 .. p_hi = t_end.div_ceil(64)` via
+    /// `F_NOCACHE pread`, decoding local token `loc in [t_start .. t_end)` into head buffer offset
+    /// `(dst_pos0 + (loc - t_start)) * HD`. Returns `(pages_read, disk_bytes_read)`.
+    fn decode_full_range_to_heads(
         &self,
-        eng: &Engine,
+        t_start: usize,
+        t_end: usize,
         dst_pos0: usize,
-        skip_first: usize,
-    ) -> Result<u64, String> {
+        k_heads: &[usize],
+        v_heads: &[usize],
+    ) -> Result<(usize, u64), String> {
         let n_toks = self.n_tokens();
-        if skip_first >= n_toks {
-            return Ok(0);
+        if t_start > t_end || t_end > n_toks {
+            return Err(format!(
+                "full-KV slice [{t_start}..{t_end}) out of bounds for {} ({n_toks} tok)",
+                self.path
+            ));
         }
-        let n_pages = self.header.n_pages();
-        let first_page = skip_first / IKV_PAGE_TOKS;
+        if t_start == t_end {
+            return Ok((0, 0));
+        }
+        debug_assert_eq!(k_heads.len(), IKV_N_FULL * NKV);
+        debug_assert_eq!(v_heads.len(), IKV_N_FULL * NKV);
+
+        let p_lo = t_start / IKV_PAGE_TOKS;
+        let p_hi = t_end.div_ceil(IKV_PAGE_TOKS);
+        let total_pages = p_hi - p_lo;
         let kv_fmt = self.header.kv_format;
         let pair_b = full_pair_bytes(kv_fmt);
         let page_b = self.full_page_bytes();
         let head_b = IKV_PAGE_TOKS * pair_b;
         let slot_b = NKV * head_b;
-
-        let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
-        let bases: Vec<(usize, usize)> = full_slots
-            .iter()
-            .map(|&s| {
-                let (kb, vb, _) = eng.kv_slot(s);
-                (kb as usize, vb as usize)
-            })
-            .collect();
-        let cap = eng.full_cap.get();
-        let kv_buf = eng.kv_full.borrow();
-        let dst_addr = kv_buf.contents().as_ptr() as usize;
         let lut = h2f_lut();
         let dc_mean = &self.dc_mean;
 
         // Bounded streaming buffer: at most STREAM_PAGE_BATCH pages in RAM at once!
-        let batch_pages = STREAM_PAGE_BATCH.min(n_pages - first_page).max(1);
+        let batch_pages = STREAM_PAGE_BATCH.min(total_pages).max(1);
         let mut io_buf = vec![0u8; batch_pages * page_b];
         let mut bytes_read = 0u64;
 
-        let mut p_cur = first_page;
-        while p_cur < n_pages {
-            let n_p = (n_pages - p_cur).min(batch_pages);
+        let mut p_cur = p_lo;
+        while p_cur < p_hi {
+            let n_p = (p_hi - p_cur).min(batch_pages);
             let read_len = n_p * page_b;
             let file_off = self.header.full_pages_off + (p_cur as u64) * (page_b as u64);
             self.file
@@ -1061,7 +1082,6 @@ impl MountedIkv {
             let n_tasks = n_p * IKV_N_FULL * NKV;
             let next = AtomicUsize::new(0);
             let io_ref = &io_buf[..read_len];
-            let bases_ref = &bases;
 
             std::thread::scope(|sc| {
                 for _ in 0..N_THREADS.min(n_tasks) {
@@ -1079,23 +1099,23 @@ impl MountedIkv {
                             let g = rem % NKV;
                             let page_idx = p_cur + lp;
                             let tok_p0 = page_idx * IKV_PAGE_TOKS;
-                            let tok_p1 = (tok_p0 + IKV_PAGE_TOKS).min(n_toks);
-                            let loc_a = tok_p0.max(skip_first);
+                            let tok_p1 = (tok_p0 + IKV_PAGE_TOKS).min(t_end);
+                            let loc_a = tok_p0.max(t_start);
                             if loc_a >= tok_p1 {
                                 continue;
                             }
-                            let t_start = loc_a - tok_p0;
-                            let t_end = tok_p1 - tok_p0;
+                            let pt_start = loc_a - tok_p0;
+                            let pt_end = tok_p1 - tok_p0;
 
-                            let (kb, vb) = bases_ref[fi];
-                            let dst_k_head = unsafe { (dst_addr as *mut u16).add(kb + g * cap * HD) };
-                            let dst_v_head = unsafe { (dst_addr as *mut u16).add(vb + g * cap * HD) };
+                            let head_idx = fi * NKV + g;
+                            let dst_k_head = k_heads[head_idx] as *mut u16;
+                            let dst_v_head = v_heads[head_idx] as *mut u16;
                             let src_head = &io_ref[lp * page_b + fi * slot_b + g * head_b
                                 ..lp * page_b + fi * slot_b + (g + 1) * head_b];
 
                             if kv_fmt == KV_FMT_FP16 {
-                                for t in t_start..t_end {
-                                    let dst_pos = dst_pos0 + tok_p0 + t;
+                                for t in pt_start..pt_end {
+                                    let dst_pos = dst_pos0 + (tok_p0 + t - t_start);
                                     let p_off = t * 512;
                                     unsafe {
                                         std::ptr::copy_nonoverlapping(
@@ -1113,9 +1133,9 @@ impl MountedIkv {
                             } else {
                                 let signs_k = rademacher_signs(false, fi, 0, g);
                                 let signs_v = rademacher_signs(false, fi, 1, g);
-                                let dc = &dc_mean[(fi * NKV + g) * HD..(fi * NKV + g + 1) * HD];
-                                for t in t_start..t_end {
-                                    let dst_pos = dst_pos0 + tok_p0 + t;
+                                let dc = &dc_mean[head_idx * HD..(head_idx + 1) * HD];
+                                for t in pt_start..pt_end {
+                                    let dst_pos = dst_pos0 + (tok_p0 + t - t_start);
                                     let p_off = t * pair_b;
                                     if kv_fmt == KV_FMT_WHT_KV4 {
                                         unpack_rot_lm4(&src_head[p_off..p_off + 66], lut, &mut yk);
@@ -1159,16 +1179,105 @@ impl MountedIkv {
 
             p_cur += n_p;
         }
-        drop(kv_buf);
-        Ok(bytes_read)
+        Ok((total_pages, bytes_read))
     }
 
-    /// Mount SWA tail tokens for local range `[loc_start .. loc_end)` of this file into `eng.kv_swa`
-    /// at ring indices `(file_g_start + loc) % swa_cap`.
-    pub fn mount_swa_range_into_engine(
+    /// CPU-only page-range Full-KV decoder: decodes `[t_start .. t_end)` into flat FP16 buffers
+    /// `(k_f16, v_f16, pages_read, disk_bytes_read)` with layout `[fi * NKV + g][rel_tok][HD]`.
+    /// Reads ONLY overlapping 64-token pages via `F_NOCACHE pread`.
+    #[allow(dead_code)]
+    pub fn decode_full_kv_range(
+        &self,
+        t_start: usize,
+        t_end: usize,
+    ) -> Result<(Vec<u16>, Vec<u16>, usize, u64), String> {
+        let n_toks = self.n_tokens();
+        if t_start > t_end || t_end > n_toks {
+            return Err(format!(
+                "full-KV slice [{t_start}..{t_end}) out of bounds for {} ({n_toks} tok)",
+                self.path
+            ));
+        }
+        let len = t_end - t_start;
+        let head_elems = len * HD;
+        let total_elems = IKV_N_FULL * NKV * head_elems;
+        let mut k_buf = vec![0u16; total_elems];
+        let mut v_buf = vec![0u16; total_elems];
+        if len == 0 {
+            return Ok((k_buf, v_buf, 0, 0));
+        }
+        let k_base = k_buf.as_mut_ptr() as usize;
+        let v_base = v_buf.as_mut_ptr() as usize;
+        let mut k_heads = Vec::with_capacity(IKV_N_FULL * NKV);
+        let mut v_heads = Vec::with_capacity(IKV_N_FULL * NKV);
+        for h in 0..(IKV_N_FULL * NKV) {
+            let byte_off = h * head_elems * std::mem::size_of::<u16>();
+            k_heads.push(k_base + byte_off);
+            v_heads.push(v_base + byte_off);
+        }
+        let (pages_read, bytes_read) =
+            self.decode_full_range_to_heads(t_start, t_end, 0, &k_heads, &v_heads)?;
+        Ok((k_buf, v_buf, pages_read, bytes_read))
+    }
+
+    /// Stream-decode Full-attention pages for local tokens `[t_start .. t_end)` directly into
+    /// `eng.kv_full[dst_pos0 .. dst_pos0 + (t_end - t_start)]`, reading ONLY overlapping pages
+    /// via `F_NOCACHE pread`. Returns `(pages_read, disk_bytes_read)`.
+    pub fn mount_full_slice_into_engine(
         &self,
         eng: &Engine,
-        file_g_start: usize,
+        dst_pos0: usize,
+        t_start: usize,
+        t_end: usize,
+    ) -> Result<(usize, u64), String> {
+        if t_start >= t_end {
+            return Ok((0, 0));
+        }
+        let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+        let cap = eng.full_cap.get();
+        let kv_buf = eng.kv_full.borrow();
+        let dst_addr = kv_buf.contents().as_ptr() as usize;
+        let mut k_heads = Vec::with_capacity(IKV_N_FULL * NKV);
+        let mut v_heads = Vec::with_capacity(IKV_N_FULL * NKV);
+        for &s in &full_slots {
+            let (kb, vb, _) = eng.kv_slot(s);
+            let kb = kb as usize;
+            let vb = vb as usize;
+            for g in 0..NKV {
+                let k_ptr = unsafe { (dst_addr as *mut u16).add(kb + g * cap * HD) } as usize;
+                let v_ptr = unsafe { (dst_addr as *mut u16).add(vb + g * cap * HD) } as usize;
+                k_heads.push(k_ptr);
+                v_heads.push(v_ptr);
+            }
+        }
+        let res = self.decode_full_range_to_heads(t_start, t_end, dst_pos0, &k_heads, &v_heads);
+        drop(kv_buf);
+        res
+    }
+
+    /// Stream-decode Full-attention pages for local tokens `[skip_first .. n_tokens)` directly into
+    /// `eng.kv_full[dst_pos0 + skip_first .. dst_pos0 + n_tokens]` using bounded RAM (`<= 32 MiB`) and 8 threads.
+    pub fn mount_full_into_engine(
+        &self,
+        eng: &Engine,
+        dst_pos0: usize,
+        skip_first: usize,
+    ) -> Result<u64, String> {
+        let n_toks = self.n_tokens();
+        if skip_first >= n_toks {
+            return Ok(0);
+        }
+        self.mount_full_slice_into_engine(eng, dst_pos0 + skip_first, skip_first, n_toks)
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Mount SWA tail tokens for local range `[loc_start .. loc_end)` of a slice starting at
+    /// `slice_t_start` into `eng.kv_swa` at ring indices `(dst_pos0 + (loc - slice_t_start)) % swa_cap`.
+    pub fn mount_swa_slice_into_engine(
+        &self,
+        eng: &Engine,
+        dst_pos0: usize,
+        slice_t_start: usize,
         loc_start: usize,
         loc_end: usize,
     ) -> Result<u64, String> {
@@ -1178,7 +1287,7 @@ impl MountedIkv {
             return Ok(0);
         }
         let tail_base = n_toks.saturating_sub(swa_len);
-        let eff_start = loc_start.max(tail_base);
+        let eff_start = loc_start.max(tail_base).max(slice_t_start);
         let eff_end = loc_end.min(n_toks);
         if eff_start >= eff_end {
             return Ok(0);
@@ -1253,7 +1362,7 @@ impl MountedIkv {
 
                             if kv_fmt == KV_FMT_FP16 {
                                 for t in t_start..t_end {
-                                    let ring_i = (file_g_start + tail_base + t) % cap;
+                                    let ring_i = (dst_pos0 + (tail_base + t) - slice_t_start) % cap;
                                     let p_off = t * 512;
                                     unsafe {
                                         std::ptr::copy_nonoverlapping(
@@ -1280,7 +1389,7 @@ impl MountedIkv {
                                 let signs_k = rademacher_signs(true, si, 0, g);
                                 let signs_v = rademacher_signs(true, si, 1, g);
                                 for t in t_start..t_end {
-                                    let ring_i = (file_g_start + tail_base + t) % cap;
+                                    let ring_i = (dst_pos0 + (tail_base + t) - slice_t_start) % cap;
                                     if kv_fmt == KV_FMT_WHT_KV4 || !tiered {
                                         let p_off = t * 132;
                                         unpack_rot_lm4(&src_head[p_off..p_off + 66], lut, &mut yk);
@@ -1333,6 +1442,18 @@ impl MountedIkv {
         });
         drop(kv_buf);
         Ok(swa_total_bytes as u64)
+    }
+
+    /// Mount SWA tail tokens for local range `[loc_start .. loc_end)` of this file into `eng.kv_swa`
+    /// at ring indices `(file_g_start + loc) % swa_cap`.
+    pub fn mount_swa_range_into_engine(
+        &self,
+        eng: &Engine,
+        file_g_start: usize,
+        loc_start: usize,
+        loc_end: usize,
+    ) -> Result<u64, String> {
+        self.mount_swa_slice_into_engine(eng, file_g_start, 0, loc_start, loc_end)
     }
 
     /// Mount the 48-slot short-conv tail state (`1.83 MiB` FP16 or `3.66 MiB` FP32) into `eng.cs`.
@@ -2503,6 +2624,335 @@ pub(crate) fn stitch_ikv_into_kv256k(
 }
 
 // =============================================================================
+// Hybrid `.ikv` Range-Slicing (Sub-Cartridge Token Mapper & Dense/Sparse Stitchers)
+// =============================================================================
+
+/// Exact mapping of a byte span inside a cartridge's token sequence to the maximal
+/// wholly-contained token slice `[t_start, t_end)` plus any partial boundary UTF-8 text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MappedTokenSlice {
+    pub t_start: usize,     // inclusive token index in cart.tokens()
+    pub t_end: usize,       // exclusive token index in cart.tokens()
+    pub lead_text: String,  // any partial bytes before t_start (usually empty)
+    pub trail_text: String, // any partial bytes after t_end (usually empty)
+}
+
+/// Pure CPU mapper: map `[byte_start, byte_end)` inside `tokens` (decoded via `decode_tok`) to
+/// `[t_start, t_end)` plus `lead_text` / `trail_text`, verifying exact byte-for-byte equality
+/// (`lead_text + decoded[t_start..t_end] + trail_text == expected_slice`).
+/// Returns `None` on any mismatch or invalid UTF-8 boundary so callers safely fall back to raw text.
+pub fn map_byte_span_to_tokens<F>(
+    tokens: &[u32],
+    byte_start: usize,
+    byte_end: usize,
+    expected_slice: &str,
+    decode_tok: F,
+) -> Option<MappedTokenSlice>
+where
+    F: Fn(u32) -> Vec<u8>,
+{
+    if byte_start > byte_end || (byte_end - byte_start) != expected_slice.len() {
+        return None;
+    }
+    if byte_start == byte_end {
+        return Some(MappedTokenSlice {
+            t_start: 0,
+            t_end: 0,
+            lead_text: String::new(),
+            trail_text: String::new(),
+        });
+    }
+
+    let mut cur = 0usize;
+    let mut t_start: Option<usize> = None;
+    let mut t_end = 0usize;
+    let mut lead_bytes: Vec<u8> = Vec::new();
+    let mut trail_bytes: Vec<u8> = Vec::new();
+    let mut tok_cache: Vec<Vec<u8>> = Vec::new();
+
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let tb = decode_tok(tok);
+        let tok_start = cur;
+        let tok_end = cur + tb.len();
+        cur = tok_end;
+
+        if tok_end <= byte_start {
+            continue;
+        }
+        if tok_start >= byte_end {
+            break;
+        }
+
+        if tok_start >= byte_start && tok_end <= byte_end {
+            if tb.is_empty() && t_start.is_none() {
+                continue;
+            }
+            if t_start.is_none() {
+                t_start = Some(idx);
+            }
+            t_end = idx + 1;
+            tok_cache.push(tb);
+        } else {
+            let ov_a = tok_start.max(byte_start) - tok_start;
+            let ov_b = tok_end.min(byte_end) - tok_start;
+            if t_start.is_none() {
+                lead_bytes.extend_from_slice(&tb[ov_a..ov_b]);
+            } else {
+                trail_bytes.extend_from_slice(&tb[ov_a..ov_b]);
+            }
+        }
+    }
+
+    let (mut ts, mut te) = match t_start {
+        Some(s) => (s, t_end),
+        None => (0, 0),
+    };
+    let mut cache_lo = 0usize;
+    let mut cache_hi = tok_cache.len();
+
+    // Handle byte-level BPE multi-byte UTF-8 splits across straddling boundaries cleanly.
+    let mut absorbed = 0usize;
+    while std::str::from_utf8(&lead_bytes).is_err() && cache_lo < cache_hi && absorbed < 4 {
+        lead_bytes.extend_from_slice(&tok_cache[cache_lo]);
+        cache_lo += 1;
+        ts += 1;
+        absorbed += 1;
+    }
+    absorbed = 0;
+    while std::str::from_utf8(&trail_bytes).is_err() && cache_lo < cache_hi && absorbed < 4 {
+        cache_hi -= 1;
+        te -= 1;
+        let mut combined = tok_cache[cache_hi].clone();
+        combined.extend_from_slice(&trail_bytes);
+        trail_bytes = combined;
+        absorbed += 1;
+    }
+    if cache_lo == cache_hi {
+        if std::str::from_utf8(&lead_bytes).is_err() || std::str::from_utf8(&trail_bytes).is_err() {
+            lead_bytes.extend_from_slice(&trail_bytes);
+            trail_bytes.clear();
+        }
+        ts = 0;
+        te = 0;
+    }
+
+    let mut reconstructed = Vec::with_capacity(expected_slice.len());
+    reconstructed.extend_from_slice(&lead_bytes);
+    for tb in &tok_cache[cache_lo..cache_hi] {
+        reconstructed.extend_from_slice(tb);
+    }
+    reconstructed.extend_from_slice(&trail_bytes);
+
+    if reconstructed.as_slice() != expected_slice.as_bytes() {
+        return None;
+    }
+
+    let lead_text = String::from_utf8(lead_bytes).ok()?;
+    let trail_text = String::from_utf8(trail_bytes).ok()?;
+
+    Some(MappedTokenSlice {
+        t_start: ts,
+        t_end: te,
+        lead_text,
+        trail_text,
+    })
+}
+
+/// Map `file_text[byte_start..byte_end]` against pre-loaded cartridge `tokens`, accounting for
+/// `format_file_document(rel_path, &file_text)`'s `"// === FILE: {rel_path} ===\n"` header.
+pub fn map_file_byte_span_in_tokens(
+    tokens: &[u32],
+    tk: &Tokenizer,
+    rel_path: &str,
+    file_text: &str,
+    byte_start: usize,
+    byte_end: usize,
+) -> Option<MappedTokenSlice> {
+    let expected = file_text.get(byte_start..byte_end)?;
+    let hdr_len = format!("// === FILE: {rel_path} ===\n").len();
+    map_byte_span_to_tokens(
+        tokens,
+        hdr_len + byte_start,
+        hdr_len + byte_end,
+        expected,
+        |t| tk.decode_bytes(t),
+    )
+}
+
+/// Convenience wrapper reading `cart`'s token table and mapping raw `file_text[byte_start..byte_end]`.
+#[allow(dead_code)]
+pub fn map_file_byte_span_to_ikv_tokens(
+    cart: &MountedIkv,
+    tk: &Tokenizer,
+    rel_path: &str,
+    file_text: &str,
+    byte_start: usize,
+    byte_end: usize,
+) -> Option<MappedTokenSlice> {
+    let tokens = cart.read_all_tokens().ok()?;
+    map_file_byte_span_in_tokens(&tokens, tk, rel_path, file_text, byte_start, byte_end)
+}
+
+#[derive(Clone, Debug)]
+pub struct SliceStitchStats {
+    pub stitched_tokens: usize,
+    #[allow(dead_code)]
+    pub pages_read: usize,
+    pub disk_bytes_read: u64,
+    #[allow(dead_code)]
+    pub loaded_eof_swa_and_cs: bool,
+    pub stitch_ms: f64,
+    pub end_pos: usize,
+}
+
+/// Stitch sub-cartridge slice `cart[t_start..t_end)` directly into Dense `eng.kv_full` at
+/// `[pos .. pos + (t_end - t_start))`, reading ONLY overlapping 64-token pages via `pread`.
+///
+/// - When `load_eof_swa_and_cs` is `true` (only valid when `t_end == cart.n_tokens()` and
+///   either `t_end - t_start >= EXT` or `t_start == 0`), also mounts `swa_tail` and `cs_tail`.
+/// - When `load_eof_swa_and_cs` is `false`, writes Full KV only and zeroes `eng.cs` so a
+///   subsequent `>= EXT` prefill tail refreshes SWA + `cs` cleanly.
+pub fn stitch_ikv_slice_dense(
+    eng: &Engine,
+    cart: &MountedIkv,
+    pos: usize,
+    t_start: usize,
+    t_end: usize,
+    load_eof_swa_and_cs: bool,
+) -> Result<SliceStitchStats, String> {
+    let n_toks = cart.n_tokens();
+    if t_start >= t_end || t_end > n_toks {
+        return Err(format!(
+            "invalid slice [{t_start}..{t_end}) for {} ({n_toks} tok)",
+            cart.header.source_name
+        ));
+    }
+    let len = t_end - t_start;
+    if load_eof_swa_and_cs && !(t_end == n_toks && (len >= EXT || t_start == 0)) {
+        return Err(format!(
+            "load_eof_swa_and_cs requires EOF slice with len >= {EXT} or t_start == 0 (got [{t_start}..{t_end}) / {n_toks})"
+        ));
+    }
+    let end_pos = pos + len;
+    if end_pos + 64 > eng.max_ctx {
+        return Err(format!(
+            "stitching {} slice ({len} tok) exceeds dense ctx {} (current {pos})",
+            cart.header.source_name, eng.max_ctx
+        ));
+    }
+
+    let t0 = Instant::now();
+    eng.reserve(end_pos.max(EXT).min(eng.max_ctx), true);
+
+    let (pages_read, mut disk_bytes_read) =
+        cart.mount_full_slice_into_engine(eng, pos, t_start, t_end)?;
+    let slice_toks = cart.read_tokens_range(t_start, t_end)?;
+    eng.set_tokens(pos, &slice_toks);
+
+    if load_eof_swa_and_cs {
+        let swa_win_start = end_pos.saturating_sub(EXT);
+        let swa_first = pos.max(swa_win_start);
+        let loc_start = t_start + (swa_first - pos);
+        disk_bytes_read += cart.mount_swa_slice_into_engine(eng, pos, t_start, loc_start, t_end)?;
+        disk_bytes_read += cart.mount_cs_into_engine(eng)?;
+    } else {
+        let cs_bytes = eng.cs.length();
+        unsafe {
+            std::ptr::write_bytes(eng.cs.contents().as_ptr() as *mut u8, 0, cs_bytes);
+        }
+    }
+
+    Ok(SliceStitchStats {
+        stitched_tokens: len,
+        pages_read,
+        disk_bytes_read,
+        loaded_eof_swa_and_cs: load_eof_swa_and_cs,
+        stitch_ms: t0.elapsed().as_secs_f64() * 1e3,
+        end_pos,
+    })
+}
+
+/// Stitch sub-cartridge slice `cart[t_start..t_end)` directly into a live `Kv256kPool` session
+/// at `[sess.pos .. sess.pos + (t_end - t_start))` (supports arbitrary non-page-aligned `t_start`
+/// AND arbitrary non-page-aligned `sess.pos`, updating all touched page summaries/sketches!).
+/// Uses `eng` ONLY as transient slice-sized scratch and immediately calls `eng.shrink_kv()`.
+pub fn stitch_ikv_slice_kv256k(
+    eng: &Engine,
+    pool: &mut Kv256kPool,
+    sess: &mut Kv256kSession,
+    cart: &MountedIkv,
+    t_start: usize,
+    t_end: usize,
+    load_eof_swa_and_cs: bool,
+) -> Result<SliceStitchStats, String> {
+    let n_toks = cart.n_tokens();
+    if t_start >= t_end || t_end > n_toks {
+        return Err(format!(
+            "invalid slice [{t_start}..{t_end}) for {} ({n_toks} tok)",
+            cart.header.source_name
+        ));
+    }
+    let len = t_end - t_start;
+    if load_eof_swa_and_cs && !(t_end == n_toks && (len >= EXT || t_start == 0)) {
+        return Err(format!(
+            "load_eof_swa_and_cs requires EOF slice with len >= {EXT} or t_start == 0 (got [{t_start}..{t_end}) / {n_toks})"
+        ));
+    }
+    let start_pos = sess.pos;
+    let end_pos = start_pos + len;
+    if end_pos + 64 >= pool.cfg.max_ctx {
+        return Err(format!(
+            "stitching {} slice ({len} tok) exceeds Kv256k ctx {} (current {start_pos})",
+            cart.header.source_name, pool.cfg.max_ctx
+        ));
+    }
+    if len > eng.max_ctx {
+        return Err(format!(
+            "slice {} ({len} tok) exceeds transient unpack capacity ({} tok)",
+            cart.header.source_name, eng.max_ctx
+        ));
+    }
+
+    let t0 = Instant::now();
+    eng.reserve(len.max(EXT).min(eng.max_ctx), false);
+
+    // 1. Unpack ONLY overlapping pages of `[t_start..t_end)` into transient `eng.kv_full[0..len)`
+    let (pages_read, mut disk_bytes_read) =
+        cart.mount_full_slice_into_engine(eng, 0, t_start, t_end)?;
+
+    // 2. Append into `Kv256kPool` (handling arbitrary `start_pos % pt` & summarizing completed pages)
+    if load_eof_swa_and_cs {
+        let swa_win_start = end_pos.saturating_sub(EXT);
+        let swa_first = start_pos.max(swa_win_start);
+        let swa_nkeys = end_pos - swa_first;
+        let swa_loc_start = t_start + (swa_first - start_pos);
+        if swa_nkeys > 0 {
+            disk_bytes_read +=
+                cart.mount_swa_slice_into_engine(eng, start_pos, t_start, swa_loc_start, t_end)?;
+        }
+        disk_bytes_read += cart.mount_cs_into_engine(eng)?;
+        pool.append_fp16_kv_from_engine(sess, 0, len, swa_first, swa_nkeys, true)?;
+    } else {
+        pool.append_fp16_kv_from_engine(sess, 0, len, 0, 0, false)?;
+        if let Some(cs_slot) = sess.cs_slot {
+            pool.zero_cs_slots(&[cs_slot]);
+        }
+    }
+
+    // 3. Immediately release transient dense FP16 scratch!
+    eng.shrink_kv();
+
+    Ok(SliceStitchStats {
+        stitched_tokens: len,
+        pages_read,
+        disk_bytes_read,
+        loaded_eof_swa_and_cs: load_eof_swa_and_cs,
+        stitch_ms: t0.elapsed().as_secs_f64() * 1e3,
+        end_pos,
+    })
+}
+
+// =============================================================================
 // Public Entry Point 0: `inspect_ikv` (CPU-only `< 1 ms` 4 KiB header inspection)
 // =============================================================================
 
@@ -3492,4 +3942,372 @@ pub const RELEASE_FREEZE_EPOCH: &str = \"2026-11-29T18:45Z\";\n";
     eng.release_batch();
     eng.tail.set(prev_tail);
     println!("\n[ikv-check] All temporary /tmp/inkling_ikv_test_*.ikv files cleaned up.");
+}
+
+// =============================================================================
+// CPU-Only Unit Tests for Sub-Cartridge Token Mapping & Page-Range KV Decoding
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_map_byte_span_to_tokens_exact_and_straddling_newlines() {
+        // Synthetic vocabulary with exact line-aligned tokens, tokens straddling '\n',
+        // and a 3-byte UTF-8 symbol '⚡' (0xE2 0x9A 0xA1) split across two byte-BPE tokens!
+        let vocab: Vec<&[u8]> = vec![
+            b"// === FILE: demo.rs ===\n", // 0: 25 B [0..25)
+            b"fn alpha() {\n",             // 1: 13 B [25..38)
+            b"    let x = 1;\n",           // 2: 15 B [38..53)
+            b"}\nfn beta() {\n",           // 3: 14 B [53..67)  <-- straddles '\n' between line 3 & 4!
+            b"    let y = 2;\n    let ",   // 4: 23 B [67..90)  <-- straddles '\n' between line 5 & 6!
+            b"z = 3;\n",                   // 5:  7 B [90..97)
+            &[b'}', b'\n', 0xE2],          // 6:  3 B [97..100) <-- straddles '\n' AND splits '⚡'!
+            &[0x9A, 0xA1, b' ', b'o', b'k', b'\n'], // 7: 6 B [100..106)
+            b"\n",                         // 8:  1 B [106..107) (format_file_document trailing '\n')
+        ];
+        let tokens: Vec<u32> = (0..vocab.len() as u32).collect();
+        let decode = |t: u32| -> Vec<u8> { vocab[t as usize].to_vec() };
+
+        let mut full_bytes = Vec::new();
+        for &t in &tokens {
+            full_bytes.extend_from_slice(&decode(t));
+        }
+        let full_doc = String::from_utf8(full_bytes).expect("valid UTF-8 doc");
+        let hdr = "// === FILE: demo.rs ===\n";
+        assert!(full_doc.starts_with(hdr));
+        let file_text = &full_doc[hdr.len()..full_doc.len() - 1]; // strip header + extra trailing '\n'
+
+        // Helper verifying exact reconstruction invariant!
+        let verify = |b0: usize, b1: usize| -> MappedTokenSlice {
+            let expected = &file_text[b0..b1];
+            let m = map_byte_span_to_tokens(
+                &tokens,
+                hdr.len() + b0,
+                hdr.len() + b1,
+                expected,
+                decode,
+            )
+            .expect("mapping must succeed");
+            let mut recon = m.lead_text.clone();
+            for &t in &tokens[m.t_start..m.t_end] {
+                recon.push_str(std::str::from_utf8(&decode(t)).unwrap());
+            }
+            recon.push_str(&m.trail_text);
+            assert_eq!(recon, expected, "exact byte reconstruction failed");
+            m
+        };
+
+        // 1. Exact token-aligned slice (lines 1..=2: "fn alpha() {\n    let x = 1;\n")
+        let s1 = "fn alpha() {\n    let x = 1;\n";
+        let m1 = verify(0, s1.len());
+        assert_eq!((m1.t_start, m1.t_end), (1, 3));
+        assert!(m1.lead_text.is_empty());
+        assert!(m1.trail_text.is_empty());
+
+        // 2. Straddling '\n' on two adjacent tokens with zero wholly-contained inner tokens
+        let start_beta = file_text.find("fn beta()").unwrap();
+        let end_line5 = file_text.find("    let z = 3;").unwrap();
+        let m2 = verify(start_beta, end_line5);
+        assert_eq!(m2.lead_text, "fn beta() {\n    let y = 2;\n");
+        assert_eq!((m2.t_start, m2.t_end), (0, 0));
+        assert!(m2.trail_text.is_empty());
+
+        // 2b. Straddling '\n' at BOTH start (tok 3) AND end (tok 6) with wholly-contained inner tokens [4..6)!
+        let start_bolt = file_text.find("⚡").unwrap();
+        let m2b = verify(start_beta, start_bolt);
+        assert_eq!(m2b.lead_text, "fn beta() {\n");
+        assert_eq!((m2b.t_start, m2b.t_end), (4, 6));
+        assert_eq!(m2b.trail_text, "}\n");
+
+        // 3. Straddling '\n' at start + wholly contained inner tokens (lines 4..=6)
+        let end_line6 = file_text.find("}\n⚡").unwrap();
+        let m3 = verify(start_beta, end_line6);
+        assert_eq!(m3.lead_text, "fn beta() {\n");
+        assert_eq!((m3.t_start, m3.t_end), (4, 6));
+        assert!(m3.trail_text.is_empty());
+
+        // 4. Multi-byte UTF-8 '⚡' split across straddling boundary token 6 + token 7!
+        let m4 = verify(start_bolt, file_text.len());
+        assert_eq!(m4.lead_text, "⚡ ok\n");
+        assert_eq!((m4.t_start, m4.t_end), (0, 0));
+
+        // 5. Span covering lines 1..=6 with straddling end at tok 6 ("}\n" before 0xE2)
+        let end_brace = start_bolt;
+        let m5 = verify(0, end_brace);
+        assert_eq!((m5.t_start, m5.t_end), (1, 6));
+        assert!(m5.lead_text.is_empty());
+        assert_eq!(m5.trail_text, "}\n");
+
+        // 6. Mismatched expected_slice MUST return None (safe fallback!)
+        assert!(map_byte_span_to_tokens(
+            &tokens,
+            hdr.len(),
+            hdr.len() + s1.len(),
+            &"X".repeat(s1.len()),
+            decode,
+        )
+        .is_none());
+
+        // 7. Out-of-bounds span MUST return None!
+        assert!(map_byte_span_to_tokens(&tokens, 500, 505, "12345", decode).is_none());
+    }
+
+    /// Construct a valid spec-compliant `IKV1` cartridge on disk purely on CPU (ZERO GPU!)
+    /// for any of the 3 codecs (`KV_FMT_FP16`, `KV_FMT_WHT_KV4`, `KV_FMT_WHT_K3V2`).
+    fn write_synthetic_ikv(
+        path: &Path,
+        kv_format: u32,
+        tokens: &[u32],
+        dc_mean_f32: &[f32],
+        k_fp16: &[u16], // [IKV_N_FULL * NKV][n_tokens][HD]
+        v_fp16: &[u16], // [IKV_N_FULL * NKV][n_tokens][HD]
+    ) {
+        let n_toks = tokens.len();
+        let n_pages = n_toks.div_ceil(IKV_PAGE_TOKS);
+        let pair_b = full_pair_bytes(kv_format);
+        let page_b = full_page_stride_bytes(kv_format, IKV_N_FULL, NKV, IKV_PAGE_TOKS);
+        let head_b = IKV_PAGE_TOKS * pair_b;
+        let slot_b = NKV * head_b;
+        let lut = h2f_lut();
+
+        let source_name = "synthetic_test.rs";
+        let hdr_bytes = align_up((FIXED_HEADER_BYTES + source_name.len()) as u64, IKV_ALIGN);
+        let tokens_off = hdr_bytes;
+        let tokens_len = (n_toks * 4) as u64;
+        let dc_mean_off = align_up(tokens_off + tokens_len, IKV_ALIGN);
+        let dc_mean_len = (IKV_N_FULL * NKV * HD * 2) as u64;
+        let full_pages_off = align_up(dc_mean_off + dc_mean_len, IKV_ALIGN);
+        let full_pages_len = (n_pages * page_b) as u64;
+        let page_sketch_off = align_up(full_pages_off + full_pages_len, IKV_ALIGN);
+        let page_sketch_len = (n_pages * IKV_N_FULL * NKV * IKV_PAGE_SKETCH_BYTES) as u64;
+        let swa_tail_off = align_up(page_sketch_off + page_sketch_len, IKV_ALIGN);
+        let swa_tail_len_bytes = 0u64;
+        let cs_tail_off = align_up(swa_tail_off + swa_tail_len_bytes, IKV_ALIGN);
+        let cs_tail_len = 0u64;
+
+        let header = IkvHeader {
+            magic: IKV_MAGIC,
+            version: IKV_VERSION,
+            flags: 0,
+            kv_format,
+            n_tokens: n_toks as u64,
+            swa_tail_len: 0,
+            n_full_slots: IKV_N_FULL as u32,
+            n_swa_slots: IKV_N_SWA as u32,
+            nkv: NKV as u32,
+            hd: HD as u32,
+            page_toks: IKV_PAGE_TOKS as u32,
+            content_hash: 0xDEAD_BEEF_CAFE_0001,
+            model_vocab: 200_000,
+            source_name_len: source_name.len() as u32,
+            tokens_off,
+            tokens_len,
+            dc_mean_off,
+            dc_mean_len,
+            full_pages_off,
+            full_pages_len,
+            page_sketch_off,
+            page_sketch_len,
+            swa_tail_off,
+            swa_tail_len_bytes,
+            cs_tail_off,
+            cs_tail_len,
+            source_name: source_name.to_string(),
+        };
+
+        let mut f = File::create(path).expect("create synthetic ikv");
+        let mut pos = 0u64;
+
+        let hdr_page = header.serialize_page();
+        f.write_all(&hdr_page).unwrap();
+        pos += hdr_page.len() as u64;
+
+        for &t in tokens {
+            f.write_all(&t.to_le_bytes()).unwrap();
+        }
+        pos += tokens_len;
+        write_pad_to_4k(&mut f, &mut pos).unwrap();
+
+        // Store quantized FP16 dc_mean and use exact quantized dc_mean during encode (matching packer!)
+        let mut dc_q = vec![0.0f32; IKV_N_FULL * NKV * HD];
+        for i in 0..dc_q.len() {
+            let h = if kv_format == KV_FMT_FP16 {
+                0u16
+            } else {
+                f32_to_f16(dc_mean_f32[i])
+            };
+            f.write_all(&h.to_le_bytes()).unwrap();
+            dc_q[i] = lut[h as usize];
+        }
+        pos += dc_mean_len;
+        write_pad_to_4k(&mut f, &mut pos).unwrap();
+
+        let mut page_buf = vec![0u8; page_b];
+        for p in 0..n_pages {
+            page_buf.fill(0);
+            let tok_p0 = p * IKV_PAGE_TOKS;
+            let valid = (n_toks - tok_p0).min(IKV_PAGE_TOKS);
+            for fi in 0..IKV_N_FULL {
+                for g in 0..NKV {
+                    let h_idx = fi * NKV + g;
+                    let signs_k = rademacher_signs(false, fi, 0, g);
+                    let signs_v = rademacher_signs(false, fi, 1, g);
+                    let dc = &dc_q[h_idx * HD..(h_idx + 1) * HD];
+                    let dst_head =
+                        &mut page_buf[fi * slot_b + g * head_b..fi * slot_b + (g + 1) * head_b];
+                    let mut xk = [0.0f32; HD];
+                    let mut xv = [0.0f32; HD];
+                    for t in 0..valid {
+                        let tok_i = tok_p0 + t;
+                        let base = (h_idx * n_toks + tok_i) * HD;
+                        let kr = &k_fp16[base..base + HD];
+                        let vr = &v_fp16[base..base + HD];
+                        let p_off = t * pair_b;
+                        if kv_format == KV_FMT_FP16 {
+                            for c in 0..HD {
+                                let kb = kr[c].to_le_bytes();
+                                let vb = vr[c].to_le_bytes();
+                                dst_head[p_off + c * 2] = kb[0];
+                                dst_head[p_off + c * 2 + 1] = kb[1];
+                                dst_head[p_off + 256 + c * 2] = vb[0];
+                                dst_head[p_off + 256 + c * 2 + 1] = vb[1];
+                            }
+                        } else {
+                            for c in 0..HD {
+                                xk[c] = lut[kr[c] as usize] - dc[c];
+                                xv[c] = lut[vr[c] as usize];
+                            }
+                            let yk = rotate_fwd(&xk, &signs_k);
+                            let yv = rotate_fwd(&xv, &signs_v);
+                            if kv_format == KV_FMT_WHT_KV4 {
+                                pack_rot_lm4(&yk, &mut dst_head[p_off..p_off + 66]);
+                                pack_rot_lm4(&yv, &mut dst_head[p_off + 66..p_off + 132]);
+                            } else {
+                                pack_rot_lm3(&yk, &mut dst_head[p_off..p_off + 50]);
+                                pack_rot_lm2(&yv, &mut dst_head[p_off + 50..p_off + 84]);
+                            }
+                        }
+                    }
+                }
+            }
+            f.write_all(&page_buf).unwrap();
+            pos += page_b as u64;
+        }
+        write_pad_to_4k(&mut f, &mut pos).unwrap();
+
+        let zero_sk = vec![0u8; page_sketch_len as usize];
+        f.write_all(&zero_sk).unwrap();
+        pos += page_sketch_len;
+        write_pad_to_4k(&mut f, &mut pos).unwrap();
+        f.flush().unwrap();
+    }
+
+    #[test]
+    fn test_ikv_subrange_full_kv_decode_fp16_kv4_k3v2() {
+        let n_toks = 210usize; // 4 pages: 64 + 64 + 64 + 18 (tests full + partial last page!)
+        let tokens: Vec<u32> = (0..n_toks).map(|i| 1000 + (i as u32) * 7).collect();
+        let n_heads = IKV_N_FULL * NKV;
+
+        // Deterministic non-trivial FP16 K/V + DC key mean patterns
+        let mut dc_mean = vec![0.0f32; n_heads * HD];
+        for h in 0..n_heads {
+            for c in 0..HD {
+                dc_mean[h * HD + c] = (((h * 31 + c * 17) % 100) as f32 - 50.0) * 0.025;
+            }
+        }
+        let mut k_fp16 = vec![0u16; n_heads * n_toks * HD];
+        let mut v_fp16 = vec![0u16; n_heads * n_toks * HD];
+        for h in 0..n_heads {
+            for t in 0..n_toks {
+                for c in 0..HD {
+                    let seed = ((h * 131 + t * 977 + c * 37) % 2001) as f32 - 1000.0;
+                    let kv = dc_mean[h * HD + c] + seed * 0.002;
+                    let vv = (((h * 53 + t * 419 + c * 13) % 1601) as f32 - 800.0) * 0.002;
+                    let idx = (h * n_toks + t) * HD + c;
+                    k_fp16[idx] = f32_to_f16(kv);
+                    v_fp16[idx] = f32_to_f16(vv);
+                }
+            }
+        }
+
+        let mut tmp_guard = TempFileGuard::new();
+        let pid = std::process::id();
+
+        for &kv_fmt in &[KV_FMT_FP16, KV_FMT_WHT_KV4, KV_FMT_WHT_K3V2] {
+            let p_str = tmp_guard.track(
+                std::env::temp_dir()
+                    .join(format!("inkling_subrange_test_{pid}_fmt{kv_fmt}.ikv"))
+                    .to_string_lossy()
+                    .to_string(),
+            );
+            write_synthetic_ikv(
+                Path::new(&p_str),
+                kv_fmt,
+                &tokens,
+                &dc_mean,
+                &k_fp16,
+                &v_fp16,
+            );
+
+            let cart = MountedIkv::open(&p_str).expect("open synthetic ikv");
+            assert_eq!(cart.n_tokens(), n_toks);
+            let page_b = cart.full_page_bytes() as u64;
+
+            // Full-cartridge decode reference
+            let (full_k, full_v, full_pages, full_bytes) =
+                cart.decode_full_kv_range(0, n_toks).expect("full decode");
+            assert_eq!(full_pages, 4);
+            assert_eq!(full_bytes, 4 * page_b);
+            if kv_fmt == KV_FMT_FP16 {
+                assert_eq!(full_k, k_fp16, "FP16 K must roundtrip bit-for-bit");
+                assert_eq!(full_v, v_fp16, "FP16 V must roundtrip bit-for-bit");
+            }
+
+            // Test non-page-aligned subranges spanning 1, 2, and 3 pages (including partial last page)
+            let ranges = [
+                (17usize, 53usize, 1usize),  // interior of page 0 only
+                (63, 65, 2),                 // straddles page 0 -> page 1 boundary
+                (50, 140, 3),                // pages 0, 1, 2 (page 3 NOT read!)
+                (77, 203, 3),                // pages 1, 2, 3 (page 0 NOT read!)
+                (128, 210, 2),               // exact EOF tail: pages 2, 3
+                (195, 210, 1),               // partial last page 3 only
+            ];
+
+            for (ts, te, expected_pages) in ranges {
+                let (sk, sv, pages_read, bytes_read) = cart
+                    .decode_full_kv_range(ts, te)
+                    .expect("subrange decode");
+                assert_eq!(
+                    pages_read, expected_pages,
+                    "fmt={kv_fmt} range [{ts}..{te}) must read ONLY {expected_pages} pages"
+                );
+                assert_eq!(bytes_read, expected_pages as u64 * page_b);
+
+                // Verify bit-for-bit equality against full-cartridge decode at EVERY (h, t, c)!
+                let len = te - ts;
+                for h in 0..n_heads {
+                    for rt in 0..len {
+                        let sub_off = (h * len + rt) * HD;
+                        let full_off = (h * n_toks + (ts + rt)) * HD;
+                        assert_eq!(
+                            &sk[sub_off..sub_off + HD],
+                            &full_k[full_off..full_off + HD],
+                            "K mismatch fmt={kv_fmt} range=[{ts}..{te}) head={h} rel_t={rt}"
+                        );
+                        assert_eq!(
+                            &sv[sub_off..sub_off + HD],
+                            &full_v[full_off..full_off + HD],
+                            "V mismatch fmt={kv_fmt} range=[{ts}..{te}) head={h} rel_t={rt}"
+                        );
+                    }
+                }
+
+                // Verify token subrange reader too
+                let sub_toks = cart.read_tokens_range(ts, te).expect("read_tokens_range");
+                assert_eq!(sub_toks, &tokens[ts..te]);
+            }
+        }
+    }
 }

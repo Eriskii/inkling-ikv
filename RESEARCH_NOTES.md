@@ -132,3 +132,27 @@ Tested live on M5 Pro (48 GiB) with `32` unique real 4K source chunks (`131K` un
 4. **Prototype `-O2` (`ikv link`):** Implement cross-file Zero-RoPE cosine clustering + `+ ln(count)` merging in `inkling-ikv` and measure real token reduction vs. 25-task accuracy (plus RoPE negative control).
 5. **Formal ablations:** Analyze *why* `seam = 0` beats `seam = 16` across layer depths and how offline BOS-sink stripping affects attention entropy as file count scales.
 6. **(Stretch) Prototype `-O3` (`ikv distill`):** Run a small Apple MLX self-study distillation test exporting a `2,048`-slot synthetic `.ikv` cartridge and mounting it live alongside `-O1` files inside `inkling-ikv`.
+
+---
+
+## 8. Future Brainstorms: Accelerating Prefill on Brand-New Unseen Text
+
+Two later brainstorms for speeding up prefill when `.ikv` has never seen the text before:
+
+### 8.1 Trained "Fast Prefill Slurper" Student (with Optional Slurp-Time Compression)
+- **Core Idea (Flavor A):** Keep Inkling 2 Mini **100% frozen**, and train a much smaller model (e.g., ~0.5B–1B dense encoder + 8 KV projection heads) whose sole job is slurping brand-new tokens at **10×–20× prefill speed** (`~20K–40K tok/s` on Apple Silicon) and emitting synthetic KV entries for frozen Inkling to attend over during decode.
+- **Why Inkling 2 Mini Is Uniquely Suited for This:**
+  - **Only 8 slots to predict (not 48 layers):** 40/48 layers are `1,024`-token SWA. As long as frozen Inkling prefills the final `1,024` tokens (prompt tail + user query) normally, all 40 SWA layers and short-conv states are 100% exact ground truth; the slurper *only* populates the **8 Full-Attention KV slots** for `[0 .. N - 1024]`.
+  - **Built-in token compression (Zero-RoPE bonus):** Past `d = 1,024`, those 8 Full-Attention slots have zero RoPE and zero relative position bias — they act as a pure content-addressed memory bank. The slurper does not even have to match Inkling's tokenizer or emit 1 KV vector per token; it can emit **`N/2` or `N/4` compressed synthetic KV slots** (potentially directly in `WHT-KV4` space), delivering **10×–20× faster prefill AND 2×–4× real slot compression** on unseen text in one pass.
+- **3-Stage Training Recipe:**
+  1. **Direct KV warmup:** Cosine/MSE loss against frozen Inkling's 8 Full KV slots to land inside Inkling's geometric manifold immediately.
+  2. **Frozen-teacher logit KL:** Feed the slurper's synthetic 8-slot KVs into frozen Inkling, run Inkling on the `1,024`-token tail + continuation, and backprop `KL(Inkling(real_KV) || Inkling(slurper_KV))` straight through frozen attention into the slurper.
+  3. **Downstream RL polish:** GRPO / verifiable-reward RL on needle retrieval, multi-hop QA, and coding tasks with frozen Inkling decoding (including CoT), teaching the slurper which exact facts/bindings matter to preserve vs. compress.
+- **Cheaper Prototyping Stepping Stone (Flavor B — "1-Pass Fast-Read" Inkling):** Skip Inkling's `p1/p2` loop passes during bulk prefill and train lightweight LoRA / projection heads predicting `p1`, `p2`, and `blk.23` KV slots from `p0` (~2.5×–3× speedup, native representation space, Colab-feasible).
+- **Honest Ceilings:** Should excel on bulk reading/indexing/retrieval (where prefill doesn't know the question yet and frozen Inkling still handles all decode reasoning), but loses on deep latent multi-hop deductions computed *during* prefill itself and carries OOD generalization risk on formats outside its distillation mix.
+
+### 8.2 Fuzzy KV "Engram" Tables & Incremental Edit-Diff `.ikv` Patching
+- **What doesn't scale:** A giant table of "average contexts" for arbitrary unseen prose/code fails to combinatorial explosion (low token overlap) and GPU GEMM math (scattered sparse recompute loses to clean dense prefill unless >85–90% of tokens match verbatim).
+- **What DOES work on Inkling 2 Mini:**
+  - **Incremental edit-diff `.ikv` patching:** When a file is edited mid-session, only the edited span + a **`~1,024`-token SWA healing zone** downstream is contaminated in 40/48 layers; the prefix and untouched tail can be reused directly (optionally with 2–5% TokenDance check-layer refresh on the 8 Full layers).
+  - **High-overlap template/block KV store:** Content-addressed / MinHash `512–2,048`-token `.ikv` blocks for repetitive structured inputs (API JSON payloads, shared HTML/DOM chrome, verbose test/compiler logs) where 85–95% of tokens match a template and only changed spans + local seam get recomputed.

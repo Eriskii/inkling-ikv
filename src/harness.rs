@@ -2,6 +2,7 @@
 //!
 //! Combines:
 //! - Strict canonical-path permission policy (`permissions.rs`)
+//! - OS-level macOS Seatbelt (`/usr/bin/sandbox-exec`) command sandboxing (`sandbox.rs`)
 //! - Live `.shadow-ikv/` manifest & stale-hash tracking (`shadow.rs`)
 //! - Real-time Dual Token Telemetry (`telemetry.rs`)
 //! - Zero-dependency JSON tool parser & workspace tools (`tools.rs`)
@@ -10,7 +11,9 @@
 //! - Split-pane ANSI TUI + `--plain` REPL fallback (`tui.rs`)
 
 pub mod permissions;
+pub mod sandbox;
 pub mod shadow;
+pub mod slice;
 pub mod telemetry;
 pub mod tools;
 pub mod tui;
@@ -18,7 +21,7 @@ pub mod worker;
 
 use crate::harness::permissions::PermissionPolicy;
 use crate::harness::shadow::ShadowStore;
-use crate::harness::tools::build_system_prompt;
+use crate::harness::tools::{build_system_prompt, build_system_prompt_read_only};
 use crate::harness::tui::{is_interactive_tty, run_plain_loop, run_tui_loop};
 use crate::harness::worker::{WorkerConfig, WorkerEvent, WorkerHandle};
 use std::path::PathBuf;
@@ -48,10 +51,15 @@ pub struct HarnessOpts {
     pub ctx_set: bool,
     pub max_new: usize,
     pub kv_bits: u32,
+    pub pool_bits: u32,
     pub effort: f32,
     pub temp: f32,
     pub top_p: f32,
     pub strict_edits_only: bool,
+    pub sandbox: bool,
+    pub no_tools: bool,
+    pub no_ikv: bool,
+    pub no_slice_ikv: bool,
     pub no_shadow: bool,
     pub plain: bool,
     pub sparse: bool,
@@ -72,13 +80,20 @@ pub fn run_harness(opts: HarnessOpts) {
         _ => wd_canon.join(".shadow-ikv"),
     };
 
-    let policy = match PermissionPolicy::new(&wd_canon, &shadow_path, opts.strict_edits_only) {
+    let effective_sandbox = !opts.no_tools && opts.sandbox;
+    let mut policy = match PermissionPolicy::new_with_sandbox(
+        &wd_canon,
+        &shadow_path,
+        opts.strict_edits_only,
+        effective_sandbox,
+    ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("[harness] permission policy error: {e}");
             std::process::exit(1);
         }
     };
+    policy.set_read_only_tools(opts.no_tools);
 
     let mut store = match ShadowStore::open(wd_canon.clone(), policy.shadow_dir().to_path_buf()) {
         Ok(s) => s,
@@ -87,11 +102,15 @@ pub fn run_harness(opts: HarnessOpts) {
             std::process::exit(1);
         }
     };
-    let initial_stats = match store.scan_workspace() {
-        Ok(st) => st,
-        Err(e) => {
-            eprintln!("[harness] initial workspace scan warning: {e}");
-            store.stats()
+    let initial_stats = if opts.no_ikv {
+        store.stats()
+    } else {
+        match store.scan_workspace() {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("[harness] initial workspace scan warning: {e}");
+                store.stats()
+            }
         }
     };
 
@@ -108,15 +127,33 @@ pub fn run_harness(opts: HarnessOpts) {
         .trim_end_matches(".gguf")
         .to_string();
 
-    eprintln!(
-        "[harness] workdir: {} ({} text files, {} fresh .ikv in {})",
-        wd_canon.display(),
-        initial_stats.total,
-        initial_stats.fresh,
-        policy.shadow_dir().display()
-    );
+    let sandbox_desc = if policy.read_only_tools() {
+        "NO-TOOLS (read_file & list_files only)"
+    } else if policy.sandbox_enabled() {
+        "SANDBOX ON (workdir-only, no-net)"
+    } else {
+        "SANDBOX OFF (shells prompt)"
+    };
+    if opts.no_ikv {
+        eprintln!(
+            "[harness] workdir: {} (IKV OFF: raw text prefill only) · {sandbox_desc}",
+            wd_canon.display(),
+        );
+    } else {
+        eprintln!(
+            "[harness] workdir: {} ({} text files, {} fresh .ikv in {}) · {sandbox_desc}",
+            wd_canon.display(),
+            initial_stats.total,
+            initial_stats.fresh,
+            policy.shadow_dir().display()
+        );
+    }
     let mode_desc = if opts.sparse {
-        format!("Kv256k-Sparse (ctx={}, top-k={})", opts.ctx, opts.top_k_pages)
+        let sparse_ctx = worker::resolve_sparse_ctx(opts.ctx, opts.ctx_set, true);
+        let pt = worker::resolve_sparse_page_toks(sparse_ctx);
+        let eff_top_k = worker::resolve_sparse_top_k(opts.top_k_pages, pt);
+        let pbits = if opts.pool_bits == 3 { "K3V2" } else { "KV4" };
+        format!("Kv256k-Sparse (ctx={sparse_ctx}, {pbits}, page={pt}, top-k={eff_top_k})")
     } else {
         format!("Dense FP16 (ctx={})", opts.ctx)
     };
@@ -139,14 +176,21 @@ pub fn run_harness(opts: HarnessOpts) {
         ctx: opts.ctx,
         ctx_set: opts.ctx_set,
         kv_bits: opts.kv_bits,
+        pool_bits: opts.pool_bits,
         effort: opts.effort,
         max_new: opts.max_new,
         temp: opts.temp,
         top_p: opts.top_p,
-        no_shadow: opts.no_shadow,
+        no_shadow: opts.no_shadow || opts.no_ikv,
+        no_ikv: opts.no_ikv,
         sparse: opts.sparse,
         top_k_pages: opts.top_k_pages,
-        system_prompt: build_system_prompt(&workdir_name),
+        no_tools: opts.no_tools,
+        system_prompt: if opts.no_tools {
+            build_system_prompt_read_only(&workdir_name)
+        } else {
+            build_system_prompt(&workdir_name)
+        },
     };
     let worker = WorkerHandle::spawn(worker_cfg, Arc::clone(&shadow_arc));
 
@@ -187,6 +231,8 @@ pub fn run_harness(opts: HarnessOpts) {
             opts.temp,
             opts.top_p,
             max_ctx,
+            opts.no_ikv,
+            opts.no_slice_ikv,
             policy,
             shadow_arc,
             worker,
@@ -200,6 +246,8 @@ pub fn run_harness(opts: HarnessOpts) {
             opts.temp,
             opts.top_p,
             max_ctx,
+            opts.no_ikv,
+            opts.no_slice_ikv,
             policy,
             shadow_arc,
             worker,
@@ -742,5 +790,366 @@ mod tests {
         assert_eq!(super::resolve_tui_temp(0.0, true), 0.0);
         assert_eq!(super::resolve_tui_temp(-0.5, true), 0.0);
         assert!((super::resolve_tui_temp(0.7, true) - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_sparse_page_toks_and_top_k_resolution() {
+        // Keep finer 64-token pages up through 256K (262_144); step to 128-token pages above 256K.
+        assert_eq!(super::worker::resolve_sparse_page_toks(65_536), 64);
+        assert_eq!(super::worker::resolve_sparse_page_toks(128_000), 64);
+        assert_eq!(super::worker::resolve_sparse_page_toks(131_072), 64);
+        assert_eq!(super::worker::resolve_sparse_page_toks(262_144), 64);
+        assert_eq!(super::worker::resolve_sparse_page_toks(262_145), 128);
+        assert_eq!(super::worker::resolve_sparse_page_toks(524_288), 128);
+
+        // Auto top_k (0) maintains identical 8,192-token sharp far-attention budget.
+        assert_eq!(super::worker::resolve_sparse_top_k(0, 64), 128);
+        assert_eq!(super::worker::resolve_sparse_top_k(0, 128), 64);
+
+        // Explicit --top-k overrides are clamped to 1..=128.
+        assert_eq!(super::worker::resolve_sparse_top_k(1, 64), 1);
+        assert_eq!(super::worker::resolve_sparse_top_k(32, 64), 32);
+        assert_eq!(super::worker::resolve_sparse_top_k(96, 128), 96);
+        assert_eq!(super::worker::resolve_sparse_top_k(256, 64), 128);
+
+        // Enriched shell PATH exposes installed toolchain dirs without filesystem search
+        let enriched = super::tools::build_enriched_shell_path();
+        assert!(!enriched.is_empty());
+    }
+
+    #[test]
+    fn test_permission_policy_sandbox_mode() {
+        let root = TestDir::new("perm_sbx");
+        let workdir = root.path().join("ws");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        std::fs::create_dir_all(workdir.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(workdir.join(".shadow-ikv")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(workdir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "top secret\n").unwrap();
+        std::fs::write(workdir.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(workdir.join(".shadow-ikv/manifest.tsv"), "# m\n").unwrap();
+        symlink(&outside, workdir.join("escape_dir")).unwrap();
+
+        let shadow_dir = workdir.join(".shadow-ikv");
+
+        // With sandbox = false: run_command & delete_file ALWAYS prompt.
+        let p_off = PermissionPolicy::new_with_sandbox(&workdir, &shadow_dir, false, false).unwrap();
+        assert!(!p_off.sandbox_enabled());
+        assert!(p_off.sandbox_config().is_none());
+        assert!(matches!(
+            p_off
+                .evaluate(&ToolAction::RunCommand {
+                    command: "cargo test --offline".into(),
+                })
+                .unwrap(),
+            PermissionDecision::RequirePrompt { .. }
+        ));
+        assert!(matches!(
+            p_off
+                .evaluate(&ToolAction::DeleteFile {
+                    path: "src/lib.rs".into(),
+                })
+                .unwrap(),
+            PermissionDecision::RequirePrompt { .. }
+        ));
+
+        if !super::sandbox::sandbox_exec_available() {
+            // Non-macOS host: requesting sandbox fails closed.
+            assert!(
+                PermissionPolicy::new_with_sandbox(&workdir, &shadow_dir, false, true).is_err()
+            );
+            return;
+        }
+
+        // With sandbox = true (macOS): run_command & in-workdir delete_file auto-allow!
+        let mut p_on =
+            PermissionPolicy::new_with_sandbox(&workdir, &shadow_dir, false, true).unwrap();
+        assert!(p_on.sandbox_enabled());
+        let sbx_cfg = p_on.sandbox_config().expect("sandbox config present");
+        assert!(!sbx_cfg.allow_network);
+
+        let d_cmd = p_on
+            .evaluate(&ToolAction::RunCommand {
+                command: "cargo test --offline".into(),
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                d_cmd,
+                PermissionDecision::AutoAllow { ref reason, resolved_path: None }
+                    if reason.contains("sandboxed shell")
+            ),
+            "expected sandboxed AutoAllow for run_command, got {d_cmd:?}"
+        );
+
+        let d_del_in = p_on
+            .evaluate(&ToolAction::DeleteFile {
+                path: "src/lib.rs".into(),
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                d_del_in,
+                PermissionDecision::AutoAllow { ref reason, resolved_path: Some(_) }
+                    if reason.contains("sandboxed in-workdir delete")
+            ),
+            "expected sandboxed AutoAllow for in-workdir delete, got {d_del_in:?}"
+        );
+
+        // Protected dirs (.git, .shadow-ikv), workdir root, and external paths MUST STILL prompt!
+        for bad_del in [
+            ".git/config",
+            ".shadow-ikv/manifest.tsv",
+            "../outside/secret.txt",
+            "escape_dir/secret.txt",
+            ".",
+        ] {
+            let d = p_on
+                .evaluate(&ToolAction::DeleteFile {
+                    path: bad_del.into(),
+                })
+                .unwrap();
+            assert!(
+                matches!(d, PermissionDecision::RequirePrompt { .. }),
+                "delete_file must still prompt for {bad_del}, got {d:?}"
+            );
+        }
+        for bad_write in [
+            ".git/hooks/pre-commit",
+            ".shadow-ikv/manifest.tsv",
+            "../outside/pwn.txt",
+            "escape_dir/pwn.txt",
+        ] {
+            let d = p_on
+                .evaluate(&ToolAction::WriteFile {
+                    path: bad_write.into(),
+                    bytes: 4,
+                })
+                .unwrap();
+            assert!(
+                matches!(d, PermissionDecision::RequirePrompt { .. }),
+                "write_file must still prompt for {bad_write}, got {d:?}"
+            );
+        }
+
+        // --strict-edits-only keeps reads AND deletes prompting (while sandboxed shell still runs jailed)
+        assert!(p_on.toggle_strict());
+        assert!(matches!(
+            p_on.evaluate(&ToolAction::ReadFile {
+                path: "src/lib.rs".into(),
+            })
+            .unwrap(),
+            PermissionDecision::RequirePrompt { .. }
+        ));
+        assert!(matches!(
+            p_on.evaluate(&ToolAction::DeleteFile {
+                path: "src/lib.rs".into(),
+            })
+            .unwrap(),
+            PermissionDecision::RequirePrompt { .. }
+        ));
+        assert!(matches!(
+            p_on.evaluate(&ToolAction::EditFile {
+                path: "src/lib.rs".into(),
+                old_len: 1,
+                new_len: 1,
+            })
+            .unwrap(),
+            PermissionDecision::AutoAllow { .. }
+        ));
+        assert!(matches!(
+            p_on.evaluate(&ToolAction::RunCommand {
+                command: "echo hi".into(),
+            })
+            .unwrap(),
+            PermissionDecision::AutoAllow { .. }
+        ));
+
+        // Toggling sandbox OFF via set_sandbox(false) restores prompts for shells & deletes
+        assert!(!p_on.toggle_strict());
+        assert!(!p_on.set_sandbox(false).unwrap());
+        assert!(p_on.sandbox_config().is_none());
+        assert!(matches!(
+            p_on.evaluate(&ToolAction::RunCommand {
+                command: "echo hi".into(),
+            })
+            .unwrap(),
+            PermissionDecision::RequirePrompt { .. }
+        ));
+        assert!(matches!(
+            p_on.evaluate(&ToolAction::DeleteFile {
+                path: "src/lib.rs".into(),
+            })
+            .unwrap(),
+            PermissionDecision::RequirePrompt { .. }
+        ));
+
+        // Re-enabling sandbox via set_sandbox(true)
+        assert!(p_on.set_sandbox(true).unwrap());
+        assert!(matches!(
+            p_on.evaluate(&ToolAction::RunCommand {
+                command: "echo hi".into(),
+            })
+            .unwrap(),
+            PermissionDecision::AutoAllow { .. }
+        ));
+    }
+
+    #[test]
+    fn test_notools_read_only_mode() {
+        // 1. Read-only tool declaration exposes ONLY list_files and read_file
+        let ro_schema = parse_json(super::tools::build_tool_declare_json_read_only())
+            .expect("valid read-only tool_declare JSON");
+        match ro_schema {
+            super::tools::JsonValue::Array(items) => {
+                assert_eq!(items.len(), 2);
+                let names: Vec<String> = items
+                    .iter()
+                    .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                    .collect();
+                assert_eq!(names, vec!["list_files", "read_file"]);
+            }
+            other => panic!("expected array of 2 read-only tool specs, got {other:?}"),
+        }
+
+        // Full tool declaration still has all 7 tools untouched
+        let full_schema = parse_json(build_tool_declare_json()).expect("valid full schema");
+        match full_schema {
+            super::tools::JsonValue::Array(items) => assert_eq!(items.len(), 7),
+            other => panic!("expected 7 full tool specs, got {other:?}"),
+        }
+
+        // 2. PermissionPolicy with read_only_tools = true allows ONLY in-workdir read/list
+        let root = TestDir::new("notools");
+        let workdir = root.path().join("ws");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(workdir.join("docs")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(workdir.join("docs/a.md"), "# hello\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "nope\n").unwrap();
+        symlink(&outside, workdir.join("escape_dir")).unwrap();
+
+        let shadow_dir = workdir.join(".shadow-ikv");
+        let mut policy = PermissionPolicy::new_with_sandbox(&workdir, &shadow_dir, false, false)
+            .unwrap();
+        policy.set_read_only_tools(true);
+        assert!(policy.read_only_tools());
+
+        // Allowed: in-workdir read_file and list_files
+        assert!(matches!(
+            policy
+                .evaluate(&ToolAction::ReadFile {
+                    path: "docs/a.md".into(),
+                })
+                .unwrap(),
+            PermissionDecision::AutoAllow { .. }
+        ));
+        assert!(matches!(
+            policy
+                .evaluate(&ToolAction::ListFiles {
+                    path: ".".into(),
+                })
+                .unwrap(),
+            PermissionDecision::AutoAllow { .. }
+        ));
+
+        // External read/list still require prompt (containment preserved)
+        assert!(matches!(
+            policy
+                .evaluate(&ToolAction::ReadFile {
+                    path: "../outside/secret.txt".into(),
+                })
+                .unwrap(),
+            PermissionDecision::RequirePrompt { .. }
+        ));
+        assert!(matches!(
+            policy
+                .evaluate(&ToolAction::ListFiles {
+                    path: "escape_dir".into(),
+                })
+                .unwrap(),
+            PermissionDecision::RequirePrompt { .. }
+        ));
+
+        // Hard-denied: search_files, edit_file, write_file, delete_file, run_command
+        for blocked in [
+            ToolAction::SearchFiles {
+                path: ".".into(),
+                pattern: "hello".into(),
+            },
+            ToolAction::EditFile {
+                path: "docs/a.md".into(),
+                old_len: 1,
+                new_len: 1,
+            },
+            ToolAction::WriteFile {
+                path: "docs/new.md".into(),
+                bytes: 5,
+            },
+            ToolAction::DeleteFile {
+                path: "docs/a.md".into(),
+            },
+            ToolAction::RunCommand {
+                command: "ls".into(),
+            },
+        ] {
+            let d = policy.evaluate(&blocked).unwrap();
+            assert!(
+                matches!(d, PermissionDecision::Deny { ref reason } if reason.contains("--notools")),
+                "expected Deny for {:?} in --notools mode, got {d:?}",
+                blocked
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_ikv_full_file_read_cap() {
+        let root = TestDir::new("no_ikv_cap");
+        let big_file = root.path().join("big.md");
+        // 96 KiB (> 64 KiB default MAX_READ_BYTES, < 512 KiB MAX_SHADOW_FILE_BYTES)
+        let content = "a".repeat(96 * 1024);
+        std::fs::write(&big_file, &content).unwrap();
+
+        // Default 64 KiB cap truncates
+        let default_out = super::tools::exec_read_file_text(&big_file, None, None).unwrap();
+        assert!(default_out.contains("truncated at 64 KiB"));
+
+        // --no-ikv whole-file cap (MAX_SHADOW_FILE_BYTES = 512 KiB) returns full text intact
+        let full_out = super::tools::exec_read_file_text_with_cap(
+            &big_file,
+            None,
+            None,
+            MAX_SHADOW_FILE_BYTES as usize,
+        )
+        .unwrap();
+        assert_eq!(full_out.len(), content.len());
+        assert!(!full_out.contains("truncated"));
+    }
+
+    #[test]
+    fn test_ikv_ctx_budget_guard() {
+        use super::tui::{check_ikv_ctx_budget, IKV_CTX_RESERVE_TOKS};
+
+        // Fits cleanly with reserve headroom
+        assert!(check_ikv_ctx_budget("a.md", 10_000, 100_000, 262_016, false).is_ok());
+
+        // Exact boundary fits
+        let max_fit = 262_016 - 240_000 - IKV_CTX_RESERVE_TOKS;
+        assert!(check_ikv_ctx_budget("b.md", max_fit, 240_000, 262_016, false).is_ok());
+
+        // Over budget on unread file -> tells model to slice/synthesize (no raw fallback)
+        let err_new = check_ikv_ctx_budget("38_big.md", max_fit + 1, 240_000, 262_016, false)
+            .unwrap_err();
+        assert!(err_new.contains("exceeds remaining context budget"));
+        assert!(err_new.contains("start_line/end_line"));
+
+        // Over budget on already-mounted file -> explicitly flags duplicate read
+        let err_dup = check_ikv_ctx_budget("34_punching-evil.md", 20_321, 242_000, 262_016, true)
+            .unwrap_err();
+        assert!(err_dup.contains("already read earlier"));
+        assert!(err_dup.contains("final response"));
     }
 }

@@ -10,15 +10,18 @@
 //!   helper thread while Thread 2 keeps the GPU idle shadow compiler running!
 
 use crate::harness::permissions::{PermissionDecision, PermissionPolicy, SessionGrantKey};
-use crate::harness::shadow::{ShadowEntry, ShadowState, ShadowStore};
+use crate::harness::shadow::{ShadowEntry, ShadowState, ShadowStore, MAX_SHADOW_FILE_BYTES};
+use crate::harness::slice::{
+    parse_shell_read_slices, resolve_line_range, ShellSlicePart, SliceSpec,
+};
 use crate::harness::telemetry::{fmt_bytes_compact, fmt_tok_compact, TokenTelemetry};
 use crate::harness::tools::{
-    exec_delete_file, exec_edit_file, exec_list_files, exec_read_file_text, exec_run_command,
-    exec_search_files, exec_write_file, extract_tool_calls, parse_native_tool_call,
-    strip_tool_call_blocks, CmdOutput, ParsedToolCall,
+    exec_delete_file, exec_edit_file, exec_list_files, exec_read_file_text_with_cap,
+    exec_run_command_with_sandbox, exec_search_files, exec_write_file, extract_tool_calls,
+    parse_native_tool_call, strip_tool_call_blocks, CmdOutput, ParsedToolCall, MAX_READ_BYTES,
 };
 use crate::harness::worker::{
-    ShadowWorkerStatus, ToolResultItem, WorkerCmd, WorkerEvent, WorkerHandle,
+    IkvChainSegment, ShadowWorkerStatus, ToolResultItem, WorkerCmd, WorkerEvent, WorkerHandle,
 };
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
@@ -28,6 +31,35 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CMD_TIMEOUT_SECS: u64 = 120;
+
+/// Context headroom reserved for assistant replies and tool framing so an `.ikv` mount
+/// never overflows `max_ctx` or silently falls back to slow raw-text prefill.
+pub const IKV_CTX_RESERVE_TOKS: usize = 4096;
+
+/// Verify that mounting a cached `.ikv` of `file_toks` fits inside `max_ctx` given `used_toks`
+/// (current KV position + tokens already queued in the active tool batch).
+/// Returns `Err(msg)` with a concise tool error rather than falling back to raw prefill.
+pub fn check_ikv_ctx_budget(
+    rel_path: &str,
+    file_toks: usize,
+    used_toks: usize,
+    max_ctx: usize,
+    already_mounted: bool,
+) -> Result<(), String> {
+    let free = max_ctx.saturating_sub(used_toks.saturating_add(IKV_CTX_RESERVE_TOKS));
+    if file_toks <= free {
+        return Ok(());
+    }
+    if already_mounted {
+        Err(format!(
+            "Context budget guard: '{rel_path}' ({file_toks} tok) was already read earlier in this session and re-reading it would exceed the remaining context budget ({free} tok free; {used_toks}/{max_ctx} used). Reuse what you already read or write your final response now."
+        ))
+    } else {
+        Err(format!(
+            "Context budget guard: '{rel_path}' ({file_toks} tok) exceeds remaining context budget ({free} tok free; {used_toks}/{max_ctx} used). Pass a smaller start_line/end_line range or synthesize your answer from the files already read."
+        ))
+    }
+}
 
 // =============================================================================
 // RAII TerminalGuard + Panic-Safe Restoration (`panic = "abort"` safe!)
@@ -397,6 +429,7 @@ struct AgentApp {
     tool_turns_this_prompt: usize,
     pending_tools: VecDeque<ParsedToolCall>,
     batch_results: Vec<ToolResultItem>,
+    batch_planned_toks: usize,
     pending_modal: Option<PendingPermission>,
     running_cmd: Option<RunningCommand>,
 
@@ -409,6 +442,8 @@ struct AgentApp {
     last_rescan: Instant,
     should_quit: bool,
     plain_mode: bool,
+    no_ikv: bool,
+    no_slice_ikv: bool,
 }
 
 impl AgentApp {
@@ -421,6 +456,8 @@ impl AgentApp {
         temp: f32,
         top_p: f32,
         max_ctx: usize,
+        no_ikv: bool,
+        no_slice_ikv: bool,
         policy: PermissionPolicy,
         shadow: Arc<Mutex<ShadowStore>>,
         worker: WorkerHandle,
@@ -462,6 +499,7 @@ impl AgentApp {
             tool_turns_this_prompt: 0,
             pending_tools: VecDeque::new(),
             batch_results: Vec::new(),
+            batch_planned_toks: 0,
             pending_modal: None,
             running_cmd: None,
             input: String::new(),
@@ -471,20 +509,45 @@ impl AgentApp {
             last_rescan: Instant::now(),
             should_quit: false,
             plain_mode,
+            no_ikv,
+            no_slice_ikv,
         };
-        let mode_desc = if app.policy.strict_edits_only() {
-            "STRICT edits-only (reads + shells + external writes prompt)"
+        let sandbox_desc = if app.policy.read_only_tools() {
+            "NO-TOOLS (read_file & list_files only)"
+        } else if app.policy.sandbox_enabled() {
+            "SANDBOX ON (workdir-only, no-net)"
         } else {
-            "AUTO-EDIT + AUTO-READ in workdir (shells, deletes, .git/.shadow-ikv & escapes prompt)"
+            "SANDBOX OFF (shells prompt)"
+        };
+        let mode_desc = if app.policy.read_only_tools() {
+            if app.policy.strict_edits_only() {
+                "READ-ONLY + STRICT (only read_file & list_files exist; all reads prompt)"
+            } else {
+                "READ-ONLY (--notools: ONLY in-workdir read_file & list_files allowed; all other tools blocked)"
+            }
+        } else {
+            match (app.policy.strict_edits_only(), app.policy.sandbox_enabled()) {
+                (true, true) => {
+                    "STRICT edits-only + SANDBOXED shells (reads, deletes, .git/.shadow-ikv & escapes prompt)"
+                }
+                (true, false) => "STRICT edits-only (reads + shells + deletes + external writes prompt)",
+                (false, true) => {
+                    "AUTO-EDIT + AUTO-READ + SANDBOXED shells/deletes in workdir (.git/.shadow-ikv & escapes prompt)"
+                }
+                (false, false) => {
+                    "AUTO-EDIT + AUTO-READ in workdir (shells, deletes, .git/.shadow-ikv & escapes prompt)"
+                }
+            }
         };
         let temp_lbl = if temp <= 0.0 {
             "greedy".to_string()
         } else {
             format!("temp={temp}")
         };
+        let ikv_lbl = if no_ikv { " · IKV OFF (raw prefill)" } else { "" };
         app.push_line(
             LineStyle::System,
-            format!("Ready [{kv_mode_label} · {temp_lbl}] · policy: {mode_desc}{transcript_hint} · type /help"),
+            format!("Ready [{kv_mode_label} · {temp_lbl} · {sandbox_desc}{ikv_lbl}] · policy: {mode_desc}{transcript_hint} · type /help"),
         );
         app
     }
@@ -584,11 +647,17 @@ impl AgentApp {
                             stitch_ms,
                         });
                     }
-                    let origin = if from_tool { "read_file" } else { "/mount" };
+                    let badge = if !from_tool {
+                        format!("[/mount: {rel_path}]")
+                    } else if rel_path.contains(": ") {
+                        format!("[{rel_path}]")
+                    } else {
+                        format!("[read_file: {rel_path}]")
+                    };
                     self.push_line(
                         LineStyle::IkvHit,
                         format!(
-                            "⚡ .ikv HIT ({stitch_ms:.1} ms · {tokens} tok · {}) [{origin}: {rel_path}]",
+                            "⚡ .ikv HIT ({stitch_ms:.1} ms · {tokens} tok · {}) {badge}",
                             fmt_bytes_compact(disk_bytes)
                         ),
                     );
@@ -661,6 +730,7 @@ impl AgentApp {
                     if !parsed_calls.is_empty() {
                         self.tool_turns_this_prompt += 1;
                         self.batch_results.clear();
+                        self.batch_planned_toks = 0;
                         for res in parsed_calls {
                             match res {
                                 Ok(call) => self.pending_tools.push_back(call),
@@ -750,15 +820,17 @@ impl AgentApp {
                     }
                 }
                 // Shell command may have touched files -> rescan shadow store!
-                if let Ok(mut st) = self.shadow.lock() {
-                    let _ = st.scan_workspace();
+                if !self.no_ikv {
+                    if let Ok(mut st) = self.shadow.lock() {
+                        let _ = st.scan_workspace();
+                    }
                 }
                 self.advance_tool_queue();
             }
         }
 
         // Periodic background workspace rescan every 10s when idle
-        if !self.is_busy() && self.last_rescan.elapsed() >= Duration::from_secs(10) {
+        if !self.no_ikv && !self.is_busy() && self.last_rescan.elapsed() >= Duration::from_secs(10) {
             self.last_rescan = Instant::now();
             if let Ok(mut st) = self.shadow.lock() {
                 let _ = st.scan_workspace();
@@ -838,12 +910,28 @@ impl AgentApp {
                     });
                     return;
                 }
+                Ok(PermissionDecision::Deny { reason }) => {
+                    self.push_line(
+                        LineStyle::BadgeDeny,
+                        format!(
+                            "[BLOCKED] {} {} ({reason})",
+                            action.tool_name(),
+                            action.display_target()
+                        ),
+                    );
+                    self.batch_results.push(ToolResultItem::Text {
+                        tool: action.tool_name().to_string(),
+                        target: action.display_target(),
+                        body: format!("Blocked: {reason}"),
+                    });
+                }
             }
         }
 
         // All tool calls in batch finished -> hand batch back to GPU worker!
         if !self.batch_results.is_empty() {
             let items = std::mem::take(&mut self.batch_results);
+            self.batch_planned_toks = 0;
             self.generating = true;
             self.worker.send_fg(WorkerCmd::ToolResultsBatch { items });
         }
@@ -969,8 +1057,8 @@ impl AgentApp {
                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
                 let rel_opt = self.policy.rel_to_workdir(&canon);
 
-                // Live `.ikv` mount HIT path for whole-file workspace reads!
-                if start_line.is_none() && end_line.is_none() {
+                // Live `.ikv` mount HIT path for whole-file workspace reads (bypassed in `--no-ikv` mode)!
+                if !self.no_ikv && start_line.is_none() && end_line.is_none() {
                     if let Some(rel) = &rel_opt {
                         let fresh = self
                             .shadow
@@ -978,28 +1066,172 @@ impl AgentApp {
                             .ok()
                             .and_then(|mut s| s.fresh_ikv_for(rel));
                         if let Some((ikv_path, toks, _bytes)) = fresh {
-                            if self.telemetry.naive_tok() + toks + 256 < self.telemetry.max_ctx {
-                                self.push_line(
-                                    LineStyle::ToolBody,
-                                    format!("╰─ stitching cached .ikv ({toks} tok)..."),
-                                );
-                                self.batch_results.push(ToolResultItem::MountIkv {
-                                    tool: "read_file".to_string(),
-                                    rel_path: rel.clone(),
-                                    ikv_path,
-                                });
-                                return;
+                            let used_toks = self
+                                .telemetry
+                                .naive_tok()
+                                .saturating_add(self.batch_planned_toks);
+                            let already_mounted =
+                                self.mounted_files.iter().any(|m| m.rel_path == *rel);
+                            match check_ikv_ctx_budget(
+                                rel,
+                                toks,
+                                used_toks,
+                                self.telemetry.max_ctx,
+                                already_mounted,
+                            ) {
+                                Ok(()) => {
+                                    self.batch_planned_toks =
+                                        self.batch_planned_toks.saturating_add(toks);
+                                    self.push_line(
+                                        LineStyle::ToolBody,
+                                        format!("╰─ stitching cached .ikv ({toks} tok)..."),
+                                    );
+                                    self.batch_results.push(ToolResultItem::MountIkv {
+                                        tool: "read_file".to_string(),
+                                        rel_path: rel.clone(),
+                                        ikv_path,
+                                    });
+                                    return;
+                                }
+                                Err(msg) => {
+                                    // Never silently fall back to slow raw-text prefill when a fresh
+                                    // `.ikv` exceeds remaining context! Return a crisp budget error
+                                    // so the model can slice or write its final response cleanly.
+                                    self.push_line(LineStyle::Error, format!("╰─ ✕ {msg}"));
+                                    self.batch_results.push(ToolResultItem::Text {
+                                        tool: "read_file".to_string(),
+                                        target: path,
+                                        body: msg,
+                                    });
+                                    return;
+                                }
                             }
                         }
                     }
                 }
 
-                // Fallback: raw text read + bump priority in ShadowStore for background compilation!
-                match exec_read_file_text(&canon, start_line, end_line) {
+                // Hybrid `.ikv` range-slicing path for LARGE ranged workspace reads (> 6 KiB, ~1,500+ tok).
+                // Small ranged reads (<= 6 KiB) keep line-numbered formatting for precise `edit_file`.
+                if !self.no_ikv
+                    && !self.no_slice_ikv
+                    && (start_line.is_some() || end_line.is_some())
+                {
+                    if let Some(rel) = &rel_opt {
+                        let fresh = self
+                            .shadow
+                            .lock()
+                            .ok()
+                            .and_then(|mut s| s.fresh_ikv_for(rel));
+                        if let Some((ikv_path, total_cart_toks, _bytes)) = fresh {
+                            if let Ok(raw_bytes) = std::fs::read(&canon) {
+                                if !raw_bytes[..raw_bytes.len().min(8192)].contains(&0) {
+                                    if let Ok(file_text) = String::from_utf8(raw_bytes) {
+                                        let spec = SliceSpec::LineRange {
+                                            start: start_line.unwrap_or(1).max(1),
+                                            end: end_line,
+                                        };
+                                        if let Some((s_line, e_line, b_start, b_end)) =
+                                            resolve_line_range(&file_text, &spec)
+                                        {
+                                            let slice_bytes = b_end - b_start;
+                                            if slice_bytes > 6 * 1024 {
+                                                let est_toks = ((total_cart_toks as u128
+                                                    * slice_bytes as u128)
+                                                    / file_text.len().max(1) as u128)
+                                                    as usize
+                                                    + 64;
+                                                let used_toks = self
+                                                    .telemetry
+                                                    .naive_tok()
+                                                    .saturating_add(self.batch_planned_toks);
+                                                let already_mounted = self
+                                                    .mounted_files
+                                                    .iter()
+                                                    .any(|m| m.rel_path == *rel);
+                                                let label = format!("{rel}:{s_line}..={e_line}");
+                                                match check_ikv_ctx_budget(
+                                                    &label,
+                                                    est_toks,
+                                                    used_toks,
+                                                    self.telemetry.max_ctx,
+                                                    already_mounted,
+                                                ) {
+                                                    Ok(()) => {
+                                                        self.batch_planned_toks = self
+                                                            .batch_planned_toks
+                                                            .saturating_add(est_toks);
+                                                        let total_lines = file_text.lines().count();
+                                                        let header = format!(
+                                                            "[lines {s_line}..={e_line} of {total_lines}]\n"
+                                                        );
+                                                        self.push_line(
+                                                            LineStyle::ToolBody,
+                                                            format!(
+                                                                "╰─ ⚡ stitching .ikv slice {label} (~{est_toks} tok)..."
+                                                            ),
+                                                        );
+                                                        self.batch_results.push(
+                                                            ToolResultItem::MountIkvChain {
+                                                                tool: "read_file".to_string(),
+                                                                segments: vec![
+                                                                    IkvChainSegment::Literal(header),
+                                                                    IkvChainSegment::Slice {
+                                                                        rel_path: rel.clone(),
+                                                                        ikv_path,
+                                                                        byte_start: b_start,
+                                                                        byte_end: b_end,
+                                                                        file_len: file_text.len(),
+                                                                        file_ends_with_nl: file_text
+                                                                            .ends_with('\n'),
+                                                                        label,
+                                                                        raw_fallback: file_text
+                                                                            [b_start..b_end]
+                                                                            .to_string(),
+                                                                    },
+                                                                ],
+                                                            },
+                                                        );
+                                                        return;
+                                                    }
+                                                    Err(msg) => {
+                                                        self.push_line(
+                                                            LineStyle::Error,
+                                                            format!("╰─ ✕ {msg}"),
+                                                        );
+                                                        self.batch_results.push(
+                                                            ToolResultItem::Text {
+                                                                tool: "read_file".to_string(),
+                                                                target: path,
+                                                                body: msg,
+                                                            },
+                                                        );
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fallback (or `--no-ikv` raw prefill mode): read raw text!
+                // In `--no-ikv` mode, match `.ikv`'s 512 KiB whole-file ceiling so A/B speed tests
+                // prefill the exact same full files instead of truncating at 64 KiB.
+                let read_cap = if self.no_ikv && start_line.is_none() && end_line.is_none() {
+                    MAX_SHADOW_FILE_BYTES as usize
+                } else {
+                    MAX_READ_BYTES
+                };
+                match exec_read_file_text_with_cap(&canon, start_line, end_line, read_cap) {
                     Ok(text) => {
                         let lines = text.lines().count();
                         let bytes = text.len();
-                        let suffix = if let Some(rel) = &rel_opt {
+                        let suffix = if self.no_ikv {
+                            " (raw prefill, --no-ikv)"
+                        } else if let Some(rel) = &rel_opt {
                             if let Ok(mut s) = self.shadow.lock() {
                                 s.bump_priority(rel);
                             }
@@ -1040,15 +1272,22 @@ impl AgentApp {
                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
                 match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
                     Ok(sum) => {
-                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
-                            if let Ok(mut s) = self.shadow.lock() {
-                                let _ = s.mark_modified_and_prioritize(&rel);
+                        if !self.no_ikv {
+                            if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                                if let Ok(mut s) = self.shadow.lock() {
+                                    let _ = s.mark_modified_and_prioritize(&rel);
+                                }
                             }
                         }
+                        let stale_note = if self.no_ikv {
+                            ""
+                        } else {
+                            " · marked stale & prioritized"
+                        };
                         self.push_line(
                             LineStyle::ToolBody,
                             format!(
-                                "╰─ ✓ {} match{} (+{}/-{} lines · marked stale & prioritized)",
+                                "╰─ ✓ {} match{} (+{}/-{} lines{stale_note})",
                                 sum.replacements,
                                 if sum.replacements == 1 { "" } else { "es" },
                                 sum.added_lines,
@@ -1079,14 +1318,21 @@ impl AgentApp {
                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
                 match exec_write_file(&canon, &content) {
                     Ok(msg) => {
-                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
-                            if let Ok(mut s) = self.shadow.lock() {
-                                let _ = s.mark_modified_and_prioritize(&rel);
+                        if !self.no_ikv {
+                            if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                                if let Ok(mut s) = self.shadow.lock() {
+                                    let _ = s.mark_modified_and_prioritize(&rel);
+                                }
                             }
                         }
+                        let queue_note = if self.no_ikv {
+                            ""
+                        } else {
+                            " (queued for .shadow-ikv)"
+                        };
                         self.push_line(
                             LineStyle::ToolBody,
-                            format!("╰─ ✓ {msg} (queued for .shadow-ikv)"),
+                            format!("╰─ ✓ {msg}{queue_note}"),
                         );
                         self.batch_results.push(ToolResultItem::Text {
                             tool: "write_file".to_string(),
@@ -1109,9 +1355,11 @@ impl AgentApp {
                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
                 match exec_delete_file(&canon) {
                     Ok(msg) => {
-                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
-                            if let Ok(mut s) = self.shadow.lock() {
-                                let _ = s.mark_deleted(&rel);
+                        if !self.no_ikv {
+                            if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                                if let Ok(mut s) = self.shadow.lock() {
+                                    let _ = s.mark_deleted(&rel);
+                                }
                             }
                         }
                         self.push_line(LineStyle::ToolBody, format!("╰─ ✓ {msg}"));
@@ -1132,13 +1380,44 @@ impl AgentApp {
                 }
             }
             ParsedToolCall::RunCommand { command } => {
-                self.push_line(LineStyle::ToolHeader, format!("╭─ run_command · {command}"));
+                let sandbox_cfg = self.policy.sandbox_config();
+                let hdr = if sandbox_cfg.is_some() {
+                    format!("╭─ run_command [sandbox] · {command}")
+                } else {
+                    format!("╭─ run_command · {command}")
+                };
+                self.push_line(LineStyle::ToolHeader, hdr);
+
+                // Pure unmodified shell read-slice interception via cached `.ikv` (zero subprocess spawn!)
+                if !self.no_ikv && !self.no_slice_ikv {
+                    if let Some((segments, summary, est_toks)) =
+                        self.try_intercept_shell_read_slice(&command)
+                    {
+                        self.push_line(
+                            LineStyle::ToolBody,
+                            format!(
+                                "╰─ ⚡ intercepting shell read-slice via .ikv ({summary}, ~{est_toks} tok)"
+                            ),
+                        );
+                        self.batch_results.push(ToolResultItem::MountIkvChain {
+                            tool: "run_command".to_string(),
+                            segments,
+                        });
+                        return;
+                    }
+                }
+
                 // Execute on a background thread so TUI stays 60fps AND GPU shadow compiler runs!
                 let (tx, rx) = mpsc::channel();
                 let cmd_clone = command.clone();
                 let wd_clone = workdir;
                 std::thread::spawn(move || {
-                    let res = exec_run_command(&wd_clone, &cmd_clone, CMD_TIMEOUT_SECS);
+                    let res = exec_run_command_with_sandbox(
+                        &wd_clone,
+                        &cmd_clone,
+                        CMD_TIMEOUT_SECS,
+                        sandbox_cfg.as_ref(),
+                    );
                     let _ = tx.send(res);
                 });
                 self.running_cmd = Some(RunningCommand {
@@ -1148,6 +1427,107 @@ impl AgentApp {
                 });
             }
         }
+    }
+
+    /// Attempt to intercept a strictly read-only shell read/slice command (`cat`, `sed -n`,
+    /// `head`, `tail`, and `&&`-chained combinations with literal `echo` separators) directly
+    /// into a `ToolResultItem::MountIkvChain` backed by verified-fresh `.shadow-ikv/*.ikv`
+    /// cartridges. Returns `None` if ANY slice fails containment/freshness/budget checks or if
+    /// no slice is large enough to benefit from `.ikv` stitching (falls through cleanly to shell).
+    fn try_intercept_shell_read_slice(
+        &mut self,
+        command: &str,
+    ) -> Option<(Vec<IkvChainSegment>, String, usize)> {
+        let parts = parse_shell_read_slices(command)?;
+
+        let mut segments = Vec::with_capacity(parts.len() + 1);
+        segments.push(IkvChainSegment::Literal(
+            "[exit: exit 0, elapsed: 0 ms]\n".to_string(),
+        ));
+
+        let mut total_est_toks = 12usize;
+        let mut summary_labels: Vec<String> = Vec::new();
+        // (is_eof, slice_bytes, est_toks) for each FileSlice in order
+        let mut slice_meta: Vec<(bool, usize, usize)> = Vec::new();
+
+        for part in parts {
+            match part {
+                ShellSlicePart::LiteralText(lit) => {
+                    total_est_toks += (lit.len() / 3).max(1);
+                    segments.push(IkvChainSegment::Literal(lit));
+                }
+                ShellSlicePart::FileSlice { path, spec } => {
+                    let canon = self.policy.resolve_canonical_path(&path).ok()?;
+                    if !self.policy.is_within_workdir(&canon) || !canon.is_file() {
+                        return None;
+                    }
+                    let rel = self.policy.rel_to_workdir(&canon)?;
+                    let (ikv_path, total_cart_toks, _disk_bytes) =
+                        self.shadow.lock().ok()?.fresh_ikv_for(&rel)?;
+
+                    let raw_bytes = std::fs::read(&canon).ok()?;
+                    if raw_bytes[..raw_bytes.len().min(8192)].contains(&0) {
+                        return None;
+                    }
+                    let file_text = String::from_utf8(raw_bytes).ok()?;
+                    let (s_line, e_line, b_start, b_end) = resolve_line_range(&file_text, &spec)?;
+                    let slice_bytes = b_end - b_start;
+                    let est_toks = ((total_cart_toks as u128 * slice_bytes as u128)
+                        / file_text.len().max(1) as u128) as usize;
+                    let is_eof = b_end == file_text.len();
+
+                    let label = match spec {
+                        SliceSpec::WholeFile => format!("cat: {rel}"),
+                        SliceSpec::TailLines(_) => format!("tail: {rel}:{s_line}..={e_line}"),
+                        SliceSpec::LineRange { .. } => format!("sed: {rel}:{s_line}..={e_line}"),
+                    };
+                    summary_labels.push(format!("{rel}:{s_line}..={e_line}"));
+                    total_est_toks += est_toks;
+                    slice_meta.push((is_eof, slice_bytes, est_toks));
+
+                    segments.push(IkvChainSegment::Slice {
+                        rel_path: rel,
+                        ikv_path,
+                        byte_start: b_start,
+                        byte_end: b_end,
+                        file_len: file_text.len(),
+                        file_ends_with_nl: file_text.ends_with('\n'),
+                        label,
+                        raw_fallback: file_text[b_start..b_end].to_string(),
+                    });
+                }
+            }
+        }
+
+        if slice_meta.is_empty() {
+            return None;
+        }
+        if self.telemetry.naive_tok() + total_est_toks + 256 >= self.telemetry.max_ctx {
+            return None;
+        }
+
+        // Only intercept if at least one slice genuinely benefits from `.ikv` stitching:
+        //   - EOF tail / whole `cat` >= ~4 KiB (~1,024+ tok -> 0-prefill Case 2), OR
+        //   - Mid-file slice > ~4.5 KiB (~1,152+ tok -> hybrid Case 4), OR
+        //   - Chained earlier slice followed by enough tokens to stitch prefix!
+        let mut any_benefit = false;
+        for (idx, &(is_eof, slice_bytes, est_toks)) in slice_meta.iter().enumerate() {
+            let after_est: usize = slice_meta[idx + 1..].iter().map(|x| x.2).sum();
+            let need_tail = 1024usize.saturating_sub(after_est);
+            if (is_eof && (est_toks >= 1024 || slice_bytes >= 4096))
+                || (!is_eof && (est_toks >= 1152 || slice_bytes >= 4608))
+                || (after_est >= 1024 && (est_toks >= 128 || slice_bytes >= 512))
+                || (after_est > 0 && est_toks > need_tail + 128)
+            {
+                any_benefit = true;
+                break;
+            }
+        }
+        if !any_benefit {
+            return None;
+        }
+
+        Some((segments, summary_labels.join(" + "), total_est_toks))
     }
 
     fn dispatch_slash_mount(&mut self, canon: PathBuf) {
@@ -1205,27 +1585,58 @@ impl AgentApp {
 
         match cmd {
             "/help" => {
-                let policy_str = if self.policy.strict_edits_only() {
-                    "STRICT (--strict-edits-only ON): in-workdir edits auto-allowed; reads/shells/deletes/.git/.shadow-ikv/escapes prompt"
+                let sandbox_str = if self.policy.read_only_tools() {
+                    "NO-TOOLS (read_file & list_files only)"
+                } else if self.policy.sandbox_enabled() {
+                    "SANDBOX ON (workdir-only, no-net)"
                 } else {
-                    "DEFAULT: in-workdir edits & reads auto-allowed; shells/deletes/.git/.shadow-ikv/escapes ALWAYS prompt"
+                    "SANDBOX OFF (shells prompt)"
+                };
+                let policy_str = if self.policy.read_only_tools() {
+                    if self.policy.strict_edits_only() {
+                        "READ-ONLY + STRICT (--notools): ONLY read_file & list_files exist; all reads prompt"
+                    } else {
+                        "READ-ONLY (--notools): ONLY in-workdir read_file & list_files auto-allowed; search/edit/write/delete/shell disabled"
+                    }
+                } else {
+                    match (self.policy.strict_edits_only(), self.policy.sandbox_enabled()) {
+                        (true, true) => {
+                            "STRICT (--strict-edits-only ON): in-workdir edits & sandboxed shells auto-allowed; reads/deletes/.git/.shadow-ikv/escapes prompt"
+                        }
+                        (true, false) => {
+                            "STRICT (--strict-edits-only ON): in-workdir edits auto-allowed; reads/shells/deletes/.git/.shadow-ikv/escapes prompt"
+                        }
+                        (false, true) => {
+                            "DEFAULT + SANDBOX: in-workdir edits, reads, deletes & sandboxed shells auto-allowed; .git/.shadow-ikv/escapes ALWAYS prompt"
+                        }
+                        (false, false) => {
+                            "DEFAULT (sandbox off): in-workdir edits & reads auto-allowed; shells/deletes/.git/.shadow-ikv/escapes ALWAYS prompt"
+                        }
+                    }
                 };
                 for l in [
                     "Commands:",
-                    "  /help          show this help & permission policy",
-                    "  /tokens        show detailed Dual Token Telemetry (naive vs computed, SWA/Global/48L, Kv256k-Sparse, RAM)",
-                    "  /shadow        rescan workspace & list .shadow-ikv/ file status",
-                    "  /mount <path>  mount a file's .ikv directly into live KV context (compiles if needed)",
-                    "  /pack-now      prioritize & pack all pending/stale workspace files into .shadow-ikv/",
-                    "  /strict        toggle --strict-edits-only permission mode",
-                    "  /effort <f>    set thinking effort level (0.0 .. 1.0)",
-                    "  /temp <f>      set sampling temperature (default 1.0; 0 = greedy)",
-                    "  /backend       toggle KV backend (Kv256k-Sparse 256K <-> Dense FP16) [also /sparse, /dense]",
-                    "  /transcript    show path to auto-saved session transcript markdown",
-                    "  /clear         reset conversation context & transcript",
-                    "  /quit          exit harness cleanly",
+                    "  /help              show this help & permission policy",
+                    "  /tokens            show detailed Dual Token Telemetry (naive vs computed, SWA/Global/48L, Kv256k-Sparse, RAM)",
+                    "  /shadow            rescan workspace & list .shadow-ikv/ file status",
+                    "  /mount <path>      mount a file's .ikv directly into live KV context (compiles if needed)",
+                    "  /pack-now          prioritize & pack all pending/stale workspace files into .shadow-ikv/",
+                    "  /sandbox [on|off]  toggle macOS Seatbelt shell sandbox (workdir-only, no-net)",
+                    "  /strict            toggle --strict-edits-only permission mode",
+                    "  /effort <f>        set thinking effort level (0.0 .. 1.0)",
+                    "  /temp <f>          set sampling temperature (default 1.0; 0 = greedy)",
+                    "  /backend           toggle KV backend (Kv256k-Sparse 256K <-> Dense FP16) [also /sparse, /dense]",
+                    "  /transcript        show path to auto-saved session transcript markdown",
+                    "  /clear             reset conversation context & transcript",
+                    "  /quit              exit harness cleanly",
                     "Keys: PgUp/PgDn or Alt+Up/Down scroll · Up/Down history · Ctrl+C stop/quit",
+                    &format!("Sandbox: {sandbox_str}"),
                     &format!("Policy: {policy_str}"),
+                    if self.no_ikv {
+                        "IKV: OFF (--no-ikv: raw text prefill only, zero .ikv caching/mounting)"
+                    } else {
+                        "IKV: ON (live .shadow-ikv/ idle packing & instant read_file .ikv mounting)"
+                    },
                 ] {
                     self.push_line(LineStyle::System, l);
                 }
@@ -1272,6 +1683,13 @@ impl AgentApp {
                 }
             }
             "/shadow" => {
+                if self.no_ikv {
+                    self.push_line(
+                        LineStyle::System,
+                        "Shadow .ikv disabled (--no-ikv mode: raw text prefill only)",
+                    );
+                    return;
+                }
                 let res = self.shadow.lock().ok().map(|mut s| {
                     let _ = s.scan_workspace();
                     (s.stats(), s.entries_snapshot(), s.queue_snapshot())
@@ -1326,6 +1744,13 @@ impl AgentApp {
                 }
             }
             "/mount" => {
+                if self.no_ikv {
+                    self.push_line(
+                        LineStyle::Error,
+                        "/mount disabled in --no-ikv mode (raw text prefill only)",
+                    );
+                    return;
+                }
                 if arg.is_empty() {
                     self.push_line(LineStyle::Error, "usage: /mount <path>");
                     return;
@@ -1358,19 +1783,74 @@ impl AgentApp {
                             for_slash_mount: true,
                         });
                     }
+                    Ok(PermissionDecision::Deny { reason }) => {
+                        self.push_line(LineStyle::BadgeDeny, format!("/mount blocked: {reason}"));
+                    }
                 }
             }
             "/pack-now" => {
+                if self.no_ikv {
+                    self.push_line(
+                        LineStyle::System,
+                        "/pack-now disabled in --no-ikv mode (raw text prefill only)",
+                    );
+                    return;
+                }
                 self.worker.send_bg_hint(WorkerCmd::PackNow);
+            }
+            "/sandbox" => {
+                if self.policy.read_only_tools() {
+                    self.push_line(
+                        LineStyle::System,
+                        "NO-TOOLS mode is active: shell commands and writes are completely disabled (only list_files & read_file are allowed)",
+                    );
+                    return;
+                }
+                let target = match arg.to_ascii_lowercase().as_str() {
+                    "" => !self.policy.sandbox_enabled(),
+                    "on" | "1" | "true" | "enable" => true,
+                    "off" | "0" | "false" | "disable" => false,
+                    _ => {
+                        self.push_line(LineStyle::Error, "usage: /sandbox [on|off]");
+                        return;
+                    }
+                };
+                match self.policy.set_sandbox(target) {
+                    Ok(true) => {
+                        self.push_line(
+                            LineStyle::System,
+                            "SANDBOX ON (workdir-only, no-net): run_command & in-workdir deletes auto-allowed inside macOS Seatbelt jail (.git/.shadow-ikv & escapes prompt)",
+                        );
+                    }
+                    Ok(false) => {
+                        self.push_line(
+                            LineStyle::System,
+                            "SANDBOX OFF (shells prompt): run_command & delete_file now require interactive approval",
+                        );
+                    }
+                    Err(e) => {
+                        self.push_line(LineStyle::Error, e);
+                    }
+                }
             }
             "/strict" => {
                 let on = self.policy.toggle_strict();
+                let sbx = self.policy.sandbox_enabled();
                 self.push_line(
                     LineStyle::System,
-                    if on {
-                        "STRICT mode ON: read_file/list_files/search_files now require approval (in-workdir edits remain auto-allowed)"
-                    } else {
-                        "STRICT mode OFF: in-workdir reads & edits auto-allowed (shells, deletes, .git/.shadow-ikv & escapes still prompt)"
+                    match (on, sbx) {
+                        (true, true) => {
+                            "STRICT mode ON: read_file/list_files/search_files/delete_file now require approval (in-workdir edits & sandboxed shells remain auto-allowed)"
+                        }
+                        (true, false) => {
+                            "STRICT mode ON: read_file/list_files/search_files/delete_file now require approval (in-workdir edits remain auto-allowed)"
+                        }
+                        (false, true) => {
+                            "STRICT mode OFF: in-workdir reads, edits, deletes & sandboxed shells auto-allowed (.git/.shadow-ikv & escapes still prompt)"
+                        }
+                        (false, false) => {
+                            "STRICT mode OFF: in-workdir reads & edits auto-allowed (shells, deletes, .git/.shadow-ikv & escapes still prompt)"
+                        }
                     },
                 );
             }
@@ -1426,6 +1906,7 @@ impl AgentApp {
                 self.scroll_offset = 0;
                 self.pending_tools.clear();
                 self.batch_results.clear();
+                self.batch_planned_toks = 0;
                 self.pending_modal = None;
                 self.worker.send_fg(WorkerCmd::ClearSession);
             }
@@ -1696,11 +2177,29 @@ fn render_frame(app: &mut AgentApp) {
     // -------------------------------------------------------------------------
     // Row 1: Primary Header Bar
     // -------------------------------------------------------------------------
-    let shadow_lbl = shadow_status_label(&app.shadow_status, shadow_stats.fresh, shadow_stats.total);
-    let mode_badge = if app.policy.strict_edits_only() {
-        "[STRICT]"
+    let shadow_lbl = if app.no_ikv {
+        "IKV: OFF (raw prefill)".to_string()
     } else {
-        "[AUTO-EDIT]"
+        shadow_status_label(&app.shadow_status, shadow_stats.fresh, shadow_stats.total)
+    };
+    let base_badge = if app.policy.read_only_tools() {
+        if app.policy.strict_edits_only() {
+            "STRICT|READ-ONLY"
+        } else {
+            "READ-ONLY"
+        }
+    } else {
+        match (app.policy.strict_edits_only(), app.policy.sandbox_enabled()) {
+            (true, true) => "STRICT|SANDBOX",
+            (true, false) => "STRICT|NO-SBX",
+            (false, true) => "SANDBOX",
+            (false, false) => "NO-SBX",
+        }
+    };
+    let mode_badge = if app.no_ikv {
+        format!("[{base_badge}|NO-IKV]")
+    } else {
+        format!("[{base_badge}]")
     };
     let header1_plain = format!(
         " inkling-ikv │ {} │ {} │ {} │ {} │ {}",
@@ -1834,7 +2333,7 @@ fn render_frame(app: &mut AgentApp) {
     } else if app.scroll_offset > 0 {
         " SCROLLED UP · PgUp/PgDn or Alt+Up/Down scroll · Enter sends prompt "
     } else {
-        " /help · /tokens · /shadow · /mount <file> · /pack-now · /strict · /clear · Ctrl+C quit "
+        " /help · /tokens · /shadow · /mount <file> · /sandbox · /strict · /clear · Ctrl+C quit "
     };
     let div_w = w.saturating_sub(display_width(hint));
     let left_dash = "─".repeat(2.min(div_w));
@@ -1935,7 +2434,9 @@ fn build_sidebar_lines(
         "\x1b[1;93m",
         format!(" MOUNTED IN CTX ({})", app.mounted_files.len()),
     ));
-    if app.mounted_files.is_empty() {
+    if app.no_ikv {
+        lines.push(("\x1b[38;5;244m", "  (disabled by --no-ikv)".to_string()));
+    } else if app.mounted_files.is_empty() {
         lines.push(("\x1b[38;5;244m", "  (none — use /mount or read)".to_string()));
     } else {
         for m in app.mounted_files.iter().rev().take(4) {
@@ -1948,6 +2449,11 @@ fn build_sidebar_lines(
 
     // Section 3: Shadow .ikv Directory List
     lines.push(("\x1b[38;5;239m", "─".repeat(sidebar_w)));
+    if app.no_ikv {
+        lines.push(("\x1b[1;94m", " SHADOW .IKV (OFF)".to_string()));
+        lines.push(("\x1b[38;5;244m", "  raw text prefill only".to_string()));
+        return lines;
+    }
     lines.push((
         "\x1b[1;94m",
         format!(
@@ -2059,6 +2565,8 @@ pub fn run_tui_loop(
     temp: f32,
     top_p: f32,
     max_ctx: usize,
+    no_ikv: bool,
+    no_slice_ikv: bool,
     policy: PermissionPolicy,
     shadow: Arc<Mutex<ShadowStore>>,
     worker: WorkerHandle,
@@ -2072,6 +2580,8 @@ pub fn run_tui_loop(
         temp,
         top_p,
         max_ctx,
+        no_ikv,
+        no_slice_ikv,
         policy,
         shadow,
         worker,
@@ -2185,6 +2695,8 @@ pub fn run_plain_loop(
     temp: f32,
     top_p: f32,
     max_ctx: usize,
+    no_ikv: bool,
+    no_slice_ikv: bool,
     policy: PermissionPolicy,
     shadow: Arc<Mutex<ShadowStore>>,
     worker: WorkerHandle,
@@ -2197,6 +2709,8 @@ pub fn run_plain_loop(
         temp,
         top_p,
         max_ctx,
+        no_ikv,
+        no_slice_ikv,
         policy,
         shadow,
         worker,

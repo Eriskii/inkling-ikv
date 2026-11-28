@@ -1,35 +1,33 @@
 # inkling-ikv
 
-Pre-compiled `.ikv` KV-cache cartridges and instant multi-file stitching for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`), built on top of [`inkling-engine`](../inkling-engine).
+Pre-compiled `.ikv` KV-cache cartridges, instant multi-file stitching, and a live coding/document-search agent harness for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`), built on top of [`erisinky` (`../inkling-engine`)](https://github.com/Eriskii/erisinky).
 
-Compile source files or directories **once** into compact, 4 KiB-aligned `IKV1` cartridges on disk, then mount and stitch arbitrary combinations of cartridges behind any system prompt in milliseconds—skipping full prompt prefill.
+- **Full write-up, interactive diagrams, and timelapse benchmarks:** [Pre-Processed KV Cartridges & Sparse Paging (`eriskii.net/research/inkling-ikv`)](https://eriskii.net/research/inkling-ikv)
 
-## Why Zero-RoPE Inkling Enables `.ikv`
+Compile source files or document archives **once** (offline or while the GPU is idle) into content-hashed, 4 KiB-aligned `IKV1` cartridges on disk, then stitch whole files or arbitrary `sed`/`head`/`tail`/`cat` line ranges directly into live KV context in milliseconds — skipping full prompt prefill.
 
-Inkling 2 Mini's architecture (`24` physical → `48` looped layer executions: `40` SWA-1024 + `8` Full-attention slots, width-4 causal convolutions) makes position-independent KV cartridges practical:
+## When to Use What
 
-1. **Zero RoPE on stored K/V vectors:** Positional bias (`r · B[d]` for `d < 1024`, zero beyond) is applied dynamically at attention time. Stored `(K, V)` vectors are **position-invariant**, so cartridges packed standalone mount and stitch at arbitrary prompt offsets without RoPE de-/re-rotation.
-2. **5:1 SWA/Full collapse:** When stitching multiple files `[f1, f2, ..., fn]`, only the trailing `<= 1,024` tokens enter the 40 sliding-window rings. Earlier files mount **only their 8 Full-attention slots** (`~5.3 KiB/tok` in `WHT-K3V2`), skipping SWA I/O and RAM entirely.
-3. **Tiny causal conv seam:** Saving the 48-slot width-4 short-conv state at file end costs just `1.83 MiB` (FP16) and cleanly bridges into the question suffix.
-4. **OOM-safe `F_NOCACHE` page layout:** All 6 cartridge sections are 4096-byte aligned and opened with `fcntl(fd, F_NOCACHE, 1)` so large 64K–256K archives never bloat macOS unified buffer cache. Full-attention pages are 64-token page-major with compact `144 B` `WHT-2bit` sub-block sketches for demand-paged top-K retrieval.
+| Goal | Command | Notes |
+|---|---|---|
+| **Coding agent on a real repo** *(recommended)* | `inkling-ikv tui --dir <repo> --sparse -c 262144 --pool-bits 4 --kv-bits 4 --effort 0.1` | `WHT-KV4` end-to-end (`M9`): `4.5×–54×` faster file reads, zero attribution blur (`6.0/6`), Seatbelt shell sandbox on by default. |
+| **Multi-file document search (read-only)** | `inkling-ikv tui --dir <docs> --sparse -c 262016 --pool-bits 4 --kv-bits 4 --notools` | Exposes only `list_files` + `read_file`. Ingested 20 full essays (`118.1K` tok) in `9.35 s` (`25.5×` faster/byte than Sparse raw; `410 ms` vs `40.7 s` on a 42K-token glossary). |
+| **Disk-tight archive / fast gist** | Add `--kv-bits 3` (keep `--pool-bits 4`) | `WHT-K3V2` on disk (`5.25 KiB/tok`, `6.10×` compression). Faster & 35% smaller on SSD, with softer verbatim proper-noun recall (`78/100` vs `89/100` on `KV4`). |
+| **Short cold session (`< 70K`) without `.ikv`** | `inkling-ikv tui --dense -c 128000 --no-ikv` | Dense FP16 wins raw prefill & decode under ~70K when no cartridges exist. |
+| **One-shot cartridge Q&A** | `inkling-ikv pack` + `inkling-ikv read --ikv a.ikv,b.ikv -p "..."` | Mounts and stitches standalone files behind any `--system` prompt at `seam = 0`. |
 
-## Benchmarks
+**Defaults & pitfalls:**
+- Keep **`--pool-bits 4`** (live `WHT-KV4` pool) whenever mounting `.ikv` cartridges — `--pool-bits 3` double-quantizes 2-bit Values (`16.3×` worse slice KL).
+- Keep **`--temp 1.0`** (Inkling's default) for agent loops; `--greedy` (`--temp 0`) tends to loop on overlapping slices and scored worst in `matrix_v2`.
+- Keep **`--seam 0`** (cartridges strip an 8-token BOS sink prefix offline, halving blind stitch KL to `0.015`).
 
-Measured on **Apple M5 Pro (48 GiB)** with `Inkling-2-Mini-Q4_K_M.gguf` via `inkling-ikv check`:
+## Storage Codecs (`--kv-bits`)
 
-| Benchmark | Quality vs Exact Fresh Prefill | Disk / Memory | Speed |
-|---|---|---|---|
-| **1-file FP16 roundtrip** | **Bit-exact** (`mean KL 0.000000`, `16/16` argmax) | Archival FP16 | Exact parity check |
-| **3-file standalone `WHT-K3V2` stitch** (`seam=0`) | **`32/32` argmax**, `mean KL 0.032`, `6/6` cross-file needles | **`5.8×` smaller** on disk vs FP16 | **`7.52×` faster TTFT** vs fresh prefill |
-| **256K-token archive (`WHT-K3V2`)** | Page-major `64`-tok blocks + `WHT-2bit` sketches | **`1.38 GiB` disk** / **`64.2 MiB` RAM mount** | `F_NOCACHE` demand `pread` |
-
-### Storage Codecs (`--kv-bits`)
-
-| Flag | Codec | Full KV Pair | Compression vs FP16 | Notes |
+| Flag | Codec | Bytes / Token (Global) | Compression vs FP16 | Best For |
 |---|---|---:|---:|---|
-| `--kv-bits 3` *(default)* | `WHT_K3V2` | `84 B` (`50 B` K + `34 B` V) | **`6.10×`** | WHT-128 + Rademacher + DC-centered 3-bit K / 2-bit V Lloyd-Max; tiered SWA tail (`WHT_KV2` outer / `WHT_KV4` recent 256) |
-| `--kv-bits 4` | `WHT_KV4` | `132 B` (`66 B` K + `66 B` V) | `3.88×` | WHT-128 + Rademacher + 4-bit Lloyd-Max + per-head DC key mean |
-| `--kv-bits 16` | `FP16` | `512 B` (`256 B` K + `256 B` V) | `1.00×` | Exact archival FP16 KV + FP32 conv state (bit-exact roundtrip) |
+| `--kv-bits 4` | `WHT_KV4` | `8.25 KiB/tok` | `3.88×` | **Recommended** for coding agents & exact entity/quote search (`M9`) |
+| `--kv-bits 3` *(CLI default)* | `WHT_K3V2` | `5.25 KiB/tok` | **`6.10×`** | Archival disk savings & fast topical browsing (`M3`) |
+| `--kv-bits 16` | `FP16` | `32.0 KiB/tok` | `1.00×` | Bit-exact roundtrip verification |
 
 ## Build & Usage
 
@@ -38,42 +36,43 @@ Requires macOS on Apple Silicon with Metal 4 and a sibling checkout of `../inkli
 ```sh
 cargo build --release
 
-# 1. Pack a file or directory once into a WHT-K3V2 .ikv cartridge
-./target/release/inkling-ikv pack -i ../inkling-engine/src/engine.rs -o engine.ikv
-./target/release/inkling-ikv pack -i ./my_crate/src -o my_crate.ikv --kv-bits 3 -c 32768
+# Interactive coding agent (live .shadow-ikv/ idle compiler + Seatbelt sandbox)
+./target/release/inkling-ikv tui --dir /path/to/repo --sparse -c 262144 --pool-bits 4 --kv-bits 4
 
-# 2. Inspect cartridge header, sections & compression stats (< 1 ms, CPU-only, no GGUF loaded)
+# Read-only document search (--notools: list_files + read_file only)
+./target/release/inkling-ikv tui --dir /path/to/docs --sparse -c 262016 --pool-bits 4 --kv-bits 4 --notools
+
+# Pack, inspect, and query standalone .ikv cartridges
+./target/release/inkling-ikv pack -i ../inkling-engine/src/engine.rs -o engine.ikv --kv-bits 4
 ./target/release/inkling-ikv inspect engine.ikv
+./target/release/inkling-ikv read --ikv engine.ikv,session.ikv -p "How does KV reservation work?"
 
-# 3. Mount & stitch multiple cartridges behind any system prompt and ask a question immediately
-./target/release/inkling-ikv read \
-  --ikv engine.ikv,session.ikv,tokenizer.ikv \
-  --system "You are a concise Rust code analyst." \
-  -p "How do Engine::reserve and Session::prefill coordinate KV capacity?"
-
-# 4. Run the empirical GPU parity & 3-file stitching verification suite
+# Verification & benchmarks
 ./target/release/inkling-ikv check -n 32 -c 8192
+./target/release/inkling-ikv task-bench --effort 0.1 --with-kv4
 ```
 
-### Options
+### TUI Harness Commands & Options
+
+Interactive slash commands: `/help`, `/tokens` (Dual Token Telemetry), `/shadow` (`.shadow-ikv/` status), `/pack-now`, `/mount <path>`, `/sparse`, `/dense`, `/sandbox [on|off]`, `/effort <f>`, `/temp <f>`, `/transcript`, `/clear`, `/quit`.
 
 | Option | Description |
 |---|---|
-| `-i, --in PATH` | Input file or directory (`pack`), or `.ikv` path (`inspect`) |
-| `-o, --out PATH` | Output `.ikv` file path (`pack`) |
-| `--kv-bits 3\|4\|16` | KV codec: `3` = `WHT_K3V2` *(default)*, `4` = `WHT_KV4`, `16` = exact `FP16` |
-| `--ikv PATH[,PATH...]` | Comma-separated (or repeatable) `.ikv` cartridges to mount & stitch (`read`) |
-| `-p, --prompt TEXT` / `-f FILE` | Question suffix text or file (`read`) |
-| `--system TEXT` | Optional system prompt prefilled before the mounted cartridges (`read`) |
-| `--seam N` | Boundary tokens recomputed per file seam (default `0`: fastest and lowest KL on `WHT-K3V2`) |
-| `-n N` | Max generated tokens (`read`: default `512`; `check`: default `32`) |
-| `--temp T` / `--greedy` | Sampling temperature (`read`: default `0.0`, GPU-pipelined greedy) |
-| `-m, --model PATH` | GGUF model file (default: LM Studio's `Inkling-2-Mini-Q4_K_M.gguf`) |
-| `-c, --ctx N` | Max context length (default `16384`; `check` default `8192`) |
+| `--dir PATH` / `--shadow PATH` | Workspace root & `.shadow-ikv/` cache path |
+| `--sparse` / `--dense` | Live KV backend (`Kv256k-Sparse` 256K default vs. Dense FP16) |
+| `--kv-bits 3\|4\|16` / `--pool-bits 3\|4` | On-disk `.ikv` codec & live sparse RAM pool codec (default pool `4`) |
+| `--notools` | Read-only mode: expose only `list_files` and `read_file` |
+| `--no-ikv` / `--no-slice-ikv` / `--no-shadow` | Control ablations: disable `.ikv`, disable `sed`/`head`/`tail` slicing, or pause background packing |
+| `--sandbox` / `--no-sandbox` | macOS Seatbelt workdir-only no-net shell jail (default ON) |
+| `--effort F` / `--temp T` / `--greedy` | Reasoning effort (TUI default `0.1`) and sampling temperature (TUI default `1.0`) |
+| `-c, --ctx N` / `-n N` / `--plain` | Context ceiling, max tokens per turn, and line-based non-TUI REPL |
 
-## Architecture & Roadmap
+## Benchmarks Summary (Apple M5 Pro, 48 GB)
 
-See [DESIGN.md](DESIGN.md) for the full **Shadow `.ikv` Preprocessor & Opaque Harness Serving System** design—covering background `FSEvents` + compile-time idle packing (`256`-token preemptible micro-batches), an opaque OpenAI `/v1/chat/completions` proxy with sub-millisecond Gear/Rabin matching, and 64-agent TokenDance + KVCOMM Master-pool sharing.
+- **Multi-file Rust coding (`matrix_v2`):** `M3` finished fastest overall (`366.4 s` vs `467.7 s` Sparse control / `402.3 s` Dense control; `54×` faster 3-file read); `M9` (`WHT-KV4` end-to-end) achieved the lowest TTFT (`24.9 s`) and a clean `6.0/6` zero-warning patch.
+- **Multi-file `--notools` document search (47-file Ziz archive):** `M9` read 20 files (`118.1K` tok) in `9.35 s` total wait (`25.5×` faster/byte than Sparse control `M4`, `12.5×` faster/byte than Dense control `M2`) with `A- (89/100)` factual accuracy; `M3` finished in `143.7 s` (`5.90 s` read wait, `B- 78/100`).
+- **Hybrid `sed` / `tail` slicing:** EOF `tail` ran `8.9×` faster on dense (`KL 0.014`, `16/16` argmax); mid-file `sed` ran `3.04×` faster (`KL 0.020`, `16/16` argmax; `75.5K` tok across 25 live slices in `1.21 s`).
+- **25-task multi-hop eval:** Sparse + CoT (`effort=0.1`) hit **`25/25 (100%)`**; blind `K3V2` `.ikv` hit `14/15` on real code at `29.7×` faster TTFT.
 
 ## License
 
