@@ -14,29 +14,34 @@ pub const DEFAULT_KV_BITS: u32 = 4;
 const DEFAULT_SERVE_HOST: &str = "127.0.0.1";
 const DEFAULT_SERVE_PORT: u16 = 8080;
 
-const USAGE: &str = "inkling-ikv - pre-compiled .ikv KV-cache cartridges & instant multi-file stitching for Inkling 2 Mini
+const USAGE: &str = "inkling-ikv - pre-compiled .ikv KV-cache cartridges, coding-agent TUI & OpenAI API server for Inkling 2 Mini
 
 usage:
+  inkling-ikv tui [--fast|--slow] [--dir PATH] [--shadow PATH] [--sparse|--dense] [--effort 0.1] [--temp 1.0] [--notools] [--no-ikv] [--no-slice-ikv] [--sandbox|--no-sandbox] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
+  inkling-ikv harness [same options as tui]
+  inkling-ikv serve [--fast|--slow] [--port 8080] [--host 127.0.0.1] [--dir PATH] [--shadow PATH] [--sparse|--dense] [--effort 0.1] [--no-ikv] [--no-shadow] [-c 262144] [-m MODEL]
+  inkling-ikv api [alias for `serve`]
   inkling-ikv pack -i <file_or_dir> -o <out.ikv> [--kv-bits 4|3|16|43|42|32] [-m MODEL] [-c CTX]
   inkling-ikv read --ikv <a.ikv,b.ikv,...> -p <question> [--system TEXT] [--seam 0] [-n 512] [--temp 0] [-m MODEL] [-c CTX]
   inkling-ikv inspect <file.ikv> [more.ikv...]
   inkling-ikv check [-n 32] [-m MODEL] [-c 8192]
   inkling-ikv task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
-  inkling-ikv tui [--dir PATH] [--shadow PATH] [--sparse|--dense] [--spec|--dspark PATH] [--spec-k 0..7] [--top-k 0] [--kv-bits 4|3|16|43|42|32] [--pool-bits 4|3] [--effort 0.1] [--temp 1.0] [--notools] [--no-ikv] [--no-slice-ikv] [--sandbox|--no-sandbox] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
-  inkling-ikv harness [same options as tui]
-  inkling-ikv serve [--dir PATH] [--shadow PATH] [--port 8080] [--host 127.0.0.1] [--sparse|--dense] [--spec|--dspark PATH] [--spec-k 0..7] [--top-k 0] [--kv-bits 4|3|16|43|42|32] [--pool-bits 4|3] [--effort 0.1] [--no-shadow] [-c 262144] [-m MODEL]
 
 commands:
+  tui         launch interactive coding-agent TUI harness with live .shadow-ikv/ idle compiler (--fast ON by default)
+  harness     alias for `tui`
+  serve       launch local OpenAI-compatible HTTP API (http://127.0.0.1:8080/v1 -> /v1/models, /v1/chat/completions; --fast ON by default)
+  api         alias for `serve`
   pack        pre-compile a file or directory into a 4 KiB-aligned .ikv KV cartridge
   read        mount & stitch one or more .ikv cartridges and answer a question immediately
   inspect     inspect .ikv header metadata, sections & compression stats (< 1 ms, no model needed)
   check       run GPU roundtrip parity & 3-file multi-cartridge stitching verification
   task-bench  run the 25-task long-context graded benchmark (FP16 Raw vs IKV-K3V2 vs Kv256k-Sparse)
-  tui         launch interactive coding-agent TUI harness with live .shadow-ikv/ idle compiler
-  harness     alias for `tui`
-  serve       launch opaque local OpenAI-compatible HTTP proxy (/v1/chat/completions) with auto .ikv stitching
 
 options:
+  --fast                 flagship faster interp'd preset (DEFAULT ON for tui/harness/serve/api):
+                         DSpark + --turbo ws3p + --think-compress 5.0 --think-compress-coda
+  --slow, --no-fast      disable --fast and run the unmodified exact 3-pass lossless Inkling 2 Mini baseline
   -i, --in PATH          input file or directory (pack), or .ikv path (inspect)
   -o, --out PATH         output .ikv cartridge path (pack)
   --dir PATH             workspace root directory for tui/harness/serve (default: .)
@@ -64,10 +69,10 @@ options:
   --greedy               same as --temp 0
   --sparse               use Kv256k-Sparse backend (default in tui/serve: 256K ctx, WHT-KV4 + WHT-2bit-sketch + Tiered-SWA)
   --dense                use legacy Dense FP16 KV backend in tui/serve (32K default ctx)
-  --spec                 enable lossless DSpark + .ikv-SAM speculative decoding (default models/mtp.safetensors)
+  --spec                 enable lossless DSpark + .ikv-SAM speculative decoding (overrides --fast turbo preset)
   --dspark PATH          path to DSpark mtp.safetensors drafter for tui/serve (implies --spec)
   --spec-k N             speculative draft tokens per step: 0 = M5 Pro cost-aware auto (default), 1..=7 = fixed
-  --turbo MODE           opt-in Turbo / LoopCD Weight-Space preset: lossless | clean | ws-clean | ws3p | ws3p-lcd | ws2p | ws2p-exact | safe | balanced | fast | max (implies --spec)
+  --turbo MODE           Turbo / LoopCD Weight-Space preset: lossless | clean | ws-clean | ws3p | ws3p-lcd | ws2p | ws2p-exact | safe | balanced | fast | max (implies --spec)
   --ws-patch PATH        opt-in LoopCD-calibrated weight-space .ipatch sidecar (implies --spec)
   --n-pass N             decode loop pass override (1..=3; default 3 or preset)
   --loop-cd MODE         opt-in LoopCD (Loop-wise Contrastive Decoding): off | hidden | logits | adaptive (default off)
@@ -75,9 +80,9 @@ options:
   --loop-cd-alpha F      LoopCD Adaptive Plausibility Constraint alpha in [0,1) (default 0.0; 0.1 = APC)
   --loop-cd-pass N       LoopCD reference (weak) recurrent loop pass 0..N_PASS-2 (default 0 = Pass 1 of 3)
   --loop-cd-no-coda      skip 6-layer coda readout for z_ref in logits/adaptive mode (faster direct-head contrast)
-  --think-compress F     opt-in Mechanistic Thinking-Only L17 compression scale (0.0 = off, 0.000% outside thinking!)
+  --think-compress F     Mechanistic Thinking-Only L17 compression scale (0.0 = off; default 5.0 under --fast, 0.000% outside thinking!)
   --think-compress-dir P path to [2304] F32 L17 steering vector (default models/think_effort_l17.f32)
-  --think-compress-coda  inject L17 steering at Pass-2 -> Coda only instead of all recurrent passes
+  --think-compress-coda  inject L17 steering at Pass-2 -> Coda only instead of all recurrent passes (default ON under --fast)
   --think-exp-bias F     opt-in 0.00 ms top-32 Effort-Expert exp_bias scale (0.0 = off; L06..23 decode only)
   --think-exp-bias-path P path to [24x128] F32 exp_bias delta (default models/think_eff_exp_bias.f32)
   --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%; tui/serve: 0 = auto [128@64-tok / 64@128-tok])
@@ -124,6 +129,8 @@ struct Opts {
     no_shadow: bool,
     plain: bool,
     sparse: bool,
+    fast: bool,
+    spec_explicit: bool,
     dspark_path: Option<String>,
     spec_k: usize,
     turbo: String,
@@ -131,6 +138,7 @@ struct Opts {
     n_pass: usize,
     loopcd: LoopCdCfg,
     think_compress: f32,
+    think_compress_set: bool,
     think_compress_dir: Option<String>,
     think_compress_coda: bool,
     think_exp_bias: f32,
@@ -138,17 +146,33 @@ struct Opts {
     positional: Vec<String>,
 }
 
-fn parse() -> (String, Opts) {
-    let mut args = std::env::args().skip(1);
+fn default_dspark_path() -> String {
+    harness::worker::resolve_model_asset(
+        &["mtp.safetensors", "dspark-intuit-mtp.safetensors"],
+        DEFAULT_DSPARK,
+    )
+}
+
+/// Apply the `--fast` preset (default ON for `tui`/`harness`/`serve`/`api`; negated by `--slow`)
+/// while honoring any explicit `--spec` / `--dspark` / `--turbo` / `--ws-patch` / `--n-pass` or
+/// `--think-compress` overrides passed by the user.
+fn apply_fast_defaults(o: &mut Opts) {
+    if !o.fast {
+        return;
+    }
+    if !o.spec_explicit {
+        o.dspark_path = Some(default_dspark_path());
+        o.turbo = "ws3p".to_string();
+    }
+    if !o.think_compress_set {
+        o.think_compress = 5.0;
+        o.think_compress_coda = true;
+    }
+}
+
+fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<(String, Opts), String> {
+    let mut args = iter.into_iter();
     let cmd = args.next().unwrap_or_else(|| "help".into());
-    if matches!(cmd.as_str(), "-h" | "--help" | "help") {
-        println!("{USAGE}");
-        std::process::exit(0);
-    }
-    if matches!(cmd.as_str(), "-V" | "--version") {
-        println!("inkling-ikv {}", env!("CARGO_PKG_VERSION"));
-        std::process::exit(0);
-    }
 
     let home = std::env::var("HOME").unwrap_or_default();
     let mut o = Opts {
@@ -186,6 +210,8 @@ fn parse() -> (String, Opts) {
         no_shadow: false,
         plain: false,
         sparse: true,
+        fast: true,
+        spec_explicit: false,
         dspark_path: None,
         spec_k: 0,
         turbo: String::new(),
@@ -193,6 +219,7 @@ fn parse() -> (String, Opts) {
         n_pass: 0,
         loopcd: LoopCdCfg::off(),
         think_compress: 0.0,
+        think_compress_set: false,
         think_compress_dir: None,
         think_compress_coda: false,
         think_exp_bias: 0.0,
@@ -201,53 +228,41 @@ fn parse() -> (String, Opts) {
     };
 
     while let Some(a) = args.next() {
-        let mut val = |flag: &str| -> String {
-            args.next().unwrap_or_else(|| {
-                eprintln!("error: missing value for {flag}");
-                std::process::exit(2);
-            })
+        let mut val = |flag: &str| -> Result<String, String> {
+            args.next()
+                .ok_or_else(|| format!("missing value for {flag}"))
         };
         match a.as_str() {
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                std::process::exit(0);
-            }
-            "-V" | "--version" => {
-                println!("inkling-ikv {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
-            }
-            "-m" | "--model" => o.model = val(&a),
+            "-h" | "--help" => return Ok(("help".to_string(), o)),
+            "-V" | "--version" => return Ok(("version".to_string(), o)),
+            "-m" | "--model" => o.model = val(&a)?,
             "-c" | "--ctx" => {
-                let raw: usize = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid integer for {a}");
-                    std::process::exit(2);
-                });
+                let raw: usize = val(&a)?
+                    .parse()
+                    .map_err(|_| format!("invalid integer for {a}"))?;
                 o.ctx = raw.max(64).div_ceil(64) * 64;
                 o.ctx_set = true;
             }
-            "-i" | "--in" => o.in_path = val(&a),
-            "-o" | "--out" => o.out_path = val(&a),
+            "-i" | "--in" => o.in_path = val(&a)?,
+            "-o" | "--out" => o.out_path = val(&a)?,
             "--kv-bits" => {
-                let v: u32 = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid integer for --kv-bits");
-                    std::process::exit(2);
-                });
+                let v: u32 = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid integer for --kv-bits".to_string())?;
                 if !matches!(v, 4 | 3 | 16 | 43 | 42 | 32) {
-                    eprintln!(
-                        "error: unsupported --kv-bits {v} (expected 4, 3, 16, 43, 42, or 32)"
-                    );
-                    std::process::exit(2);
+                    return Err(format!(
+                        "unsupported --kv-bits {v} (expected 4, 3, 16, 43, 42, or 32)"
+                    ));
                 }
                 o.kv_bits = v;
             }
             "--pool-bits" => {
-                o.pool_bits = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid integer for --pool-bits");
-                    std::process::exit(2);
-                });
+                o.pool_bits = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid integer for --pool-bits".to_string())?;
             }
             "--ikv" => {
-                for p in val(&a).split(',') {
+                for p in val(&a)?.split(',') {
                     let s = p.trim();
                     if !s.is_empty() {
                         o.ikv_files.push(s.to_string());
@@ -255,71 +270,62 @@ fn parse() -> (String, Opts) {
                 }
             }
             "-p" | "--prompt" => {
-                o.prompt = val(&a);
+                o.prompt = val(&a)?;
                 o.prompt_set = true;
             }
             "-f" | "--file" => {
-                let p = val(&a);
-                o.prompt = std::fs::read_to_string(&p).unwrap_or_else(|e| {
-                    eprintln!("error: read prompt file {p}: {e}");
-                    std::process::exit(1);
-                });
+                let p = val(&a)?;
+                o.prompt = std::fs::read_to_string(&p)
+                    .map_err(|e| format!("read prompt file {p}: {e}"))?;
                 o.prompt_set = true;
             }
-            "--system" => o.system = val(&a),
+            "--system" => o.system = val(&a)?,
             "--seam" | "--recompute-seam" => {
-                o.seam = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid integer for {a}");
-                    std::process::exit(2);
-                });
+                o.seam = val(&a)?
+                    .parse()
+                    .map_err(|_| format!("invalid integer for {a}"))?;
             }
             "-n" => {
-                o.n = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid integer for -n");
-                    std::process::exit(2);
-                });
+                o.n = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid integer for -n".to_string())?;
                 o.n_set = true;
             }
             "--temp" => {
-                o.temp = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid float for --temp");
-                    std::process::exit(2);
-                });
+                o.temp = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid float for --temp".to_string())?;
                 o.temp_set = true;
             }
             "--top-p" => {
-                o.top_p = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid float for --top-p");
-                    std::process::exit(2);
-                });
+                o.top_p = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid float for --top-p".to_string())?;
             }
             "--greedy" => {
                 o.temp = 0.0;
                 o.temp_set = true;
             }
             "--top-k" => {
-                o.top_k = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid integer for --top-k");
-                    std::process::exit(2);
-                });
+                o.top_k = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid integer for --top-k".to_string())?;
             }
             "--effort" => {
-                o.effort = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid float for --effort");
-                    std::process::exit(2);
-                });
+                o.effort = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid float for --effort".to_string())?;
                 o.effort_set = true;
             }
-            "--json" => o.json_out = val(&a),
+            "--json" => o.json_out = val(&a)?,
             "--with-kv4" => o.with_kv4 = true,
-            "--dir" => o.dir = val(&a),
-            "--shadow" => o.shadow_dir = Some(val(&a)),
-            "--host" => o.host = val(&a),
+            "--dir" => o.dir = val(&a)?,
+            "--shadow" => o.shadow_dir = Some(val(&a)?),
+            "--host" => o.host = val(&a)?,
             "--port" => {
-                o.port = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid port for --port");
-                    std::process::exit(2);
-                });
+                o.port = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid port for --port".to_string())?;
             }
             "--notools" | "--no-tools" => o.no_tools = true,
             "--no-ikv" | "--noikv" => o.no_ikv = true,
@@ -331,88 +337,105 @@ fn parse() -> (String, Opts) {
             "--plain" => o.plain = true,
             "--sparse" => o.sparse = true,
             "--dense" => o.sparse = false,
-            "--spec" => o.dspark_path = Some(DEFAULT_DSPARK.to_string()),
-            "--dspark" => o.dspark_path = Some(val(&a)),
+            "--fast" => o.fast = true,
+            "--slow" | "--no-fast" => o.fast = false,
+            "--spec" => {
+                o.dspark_path = Some(default_dspark_path());
+                o.spec_explicit = true;
+            }
+            "--dspark" => {
+                o.dspark_path = Some(val(&a)?);
+                o.spec_explicit = true;
+            }
             "--turbo" => {
-                o.turbo = val(&a);
+                o.turbo = val(&a)?;
                 if o.dspark_path.is_none() {
-                    o.dspark_path = Some(DEFAULT_DSPARK.to_string());
+                    o.dspark_path = Some(default_dspark_path());
                 }
+                o.spec_explicit = true;
             }
             "--ws-patch" | "--wspatch" => {
-                o.ws_patch = Some(val(&a));
+                o.ws_patch = Some(val(&a)?);
                 if o.dspark_path.is_none() {
-                    o.dspark_path = Some(DEFAULT_DSPARK.to_string());
+                    o.dspark_path = Some(default_dspark_path());
                 }
+                o.spec_explicit = true;
             }
             "--n-pass" | "--npass" => {
-                o.n_pass = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid integer for {a}");
-                    std::process::exit(2);
-                });
+                o.n_pass = val(&a)?
+                    .parse()
+                    .map_err(|_| format!("invalid integer for {a}"))?;
+                o.spec_explicit = true;
             }
             "--spec-k" => {
-                o.spec_k = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid integer for --spec-k");
-                    std::process::exit(2);
-                });
+                o.spec_k = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid integer for --spec-k".to_string())?;
             }
             "--think-compress" => {
-                o.think_compress = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid float for --think-compress");
-                    std::process::exit(2);
-                });
+                o.think_compress = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid float for --think-compress".to_string())?;
+                o.think_compress_set = true;
             }
-            "--think-compress-dir" => o.think_compress_dir = Some(val(&a)),
+            "--think-compress-dir" => o.think_compress_dir = Some(val(&a)?),
             "--think-compress-coda" => o.think_compress_coda = true,
             "--think-exp-bias" => {
-                o.think_exp_bias = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid float for --think-exp-bias");
-                    std::process::exit(2);
-                });
+                o.think_exp_bias = val(&a)?
+                    .parse()
+                    .map_err(|_| "invalid float for --think-exp-bias".to_string())?;
             }
-            "--think-exp-bias-path" => o.think_exp_bias_path = Some(val(&a)),
+            "--think-exp-bias-path" => o.think_exp_bias_path = Some(val(&a)?),
             "--loop-cd" | "--loopcd" => {
-                let s = val(&a);
-                o.loopcd.mode = LoopCdMode::parse(&s).unwrap_or_else(|e| {
-                    eprintln!("error: {e}");
-                    std::process::exit(2);
-                });
+                let s = val(&a)?;
+                o.loopcd.mode = LoopCdMode::parse(&s)?;
             }
             "--loop-cd-omega" | "--loopcd-omega" => {
-                o.loopcd.omega = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid float for {a}");
-                    std::process::exit(2);
-                });
+                o.loopcd.omega = val(&a)?
+                    .parse()
+                    .map_err(|_| format!("invalid float for {a}"))?;
             }
             "--loop-cd-alpha" | "--loopcd-alpha" => {
-                o.loopcd.alpha = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid float for {a}");
-                    std::process::exit(2);
-                });
+                o.loopcd.alpha = val(&a)?
+                    .parse()
+                    .map_err(|_| format!("invalid float for {a}"))?;
             }
             "--loop-cd-pass" | "--loopcd-pass" => {
-                o.loopcd.ref_pass = val(&a).parse().unwrap_or_else(|_| {
-                    eprintln!("error: invalid integer for {a}");
-                    std::process::exit(2);
-                });
+                o.loopcd.ref_pass = val(&a)?
+                    .parse()
+                    .map_err(|_| format!("invalid integer for {a}"))?;
             }
             "--loop-cd-no-coda" | "--loopcd-no-coda" => {
                 o.loopcd.use_coda = false;
             }
             s if s.starts_with('-') => {
-                eprintln!("error: unknown option {s}\n\n{USAGE}");
-                std::process::exit(2);
+                return Err(format!("unknown option {s}\n\n{USAGE}"));
             }
             pos => o.positional.push(pos.to_string()),
         }
     }
 
+    Ok((cmd, o))
+}
+
+fn parse() -> (String, Opts) {
+    let (cmd, o) = parse_from(std::env::args().skip(1)).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    if matches!(cmd.as_str(), "-h" | "--help" | "help") {
+        println!("{USAGE}");
+        std::process::exit(0);
+    }
+    if matches!(cmd.as_str(), "-V" | "--version" | "version") {
+        println!("inkling-ikv {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
     (cmd, o)
 }
 
 fn main() {
-    let (cmd, o) = parse();
+    let (cmd, mut o) = parse();
     match cmd.as_str() {
         "pack" => {
             let in_path = if !o.in_path.is_empty() {
@@ -500,6 +523,7 @@ fn main() {
             }
         }
         "tui" | "harness" => {
+            apply_fast_defaults(&mut o);
             let ctx = if o.ctx_set {
                 o.ctx
             } else if o.sparse {
@@ -552,7 +576,8 @@ fn main() {
             };
             harness::run_harness(h_opts);
         }
-        "serve" => {
+        "serve" | "api" => {
+            apply_fast_defaults(&mut o);
             let ctx = if o.ctx_set {
                 o.ctx
             } else if o.sparse {
@@ -581,6 +606,7 @@ fn main() {
                 effort,
                 sparse: o.sparse,
                 top_k_pages: o.top_k,
+                no_ikv: o.no_ikv,
                 no_shadow: o.no_shadow,
                 dspark_path: o.dspark_path,
                 spec_k: o.spec_k,
@@ -600,5 +626,84 @@ fn main() {
             eprintln!("error: unknown command '{other}'\n\n{USAGE}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_vec(args: &[&str]) -> (String, Opts) {
+        parse_from(args.iter().map(|s| s.to_string())).expect("parse args")
+    }
+
+    #[test]
+    fn fast_is_on_by_default_and_negated_by_slow() {
+        // Default: --fast is ON -> enables DSpark + ws3p + L17-Coda 5.0
+        let (cmd, mut o) = parse_vec(&["serve", "--port", "8080"]);
+        assert_eq!(cmd, "serve");
+        assert!(o.fast);
+        apply_fast_defaults(&mut o);
+        assert!(o.dspark_path.is_some());
+        assert_eq!(o.turbo, "ws3p");
+        assert!((o.think_compress - 5.0).abs() < 1e-6);
+        assert!(o.think_compress_coda);
+
+        // --slow negates --fast -> unmodified exact 3-pass lossless baseline
+        let (cmd, mut o) = parse_vec(&["tui", "--slow"]);
+        assert_eq!(cmd, "tui");
+        assert!(!o.fast);
+        apply_fast_defaults(&mut o);
+        assert!(o.dspark_path.is_none());
+        assert!(o.turbo.is_empty());
+        assert_eq!(o.think_compress, 0.0);
+        assert!(!o.think_compress_coda);
+
+        // --no-fast alias also negates --fast; last flag wins (--slow --fast vs --fast --slow)
+        let (_, mut o) = parse_vec(&["api", "--slow", "--fast"]);
+        assert!(o.fast);
+        apply_fast_defaults(&mut o);
+        assert_eq!(o.turbo, "ws3p");
+
+        let (_, mut o) = parse_vec(&["api", "--fast", "--slow"]);
+        assert!(!o.fast);
+        apply_fast_defaults(&mut o);
+        assert!(o.dspark_path.is_none());
+        assert_eq!(o.think_compress, 0.0);
+
+        let (_, mut o) = parse_vec(&["serve", "--no-fast"]);
+        assert!(!o.fast);
+        apply_fast_defaults(&mut o);
+        assert!(o.dspark_path.is_none());
+    }
+
+    #[test]
+    fn fast_respects_explicit_overrides() {
+        // Explicit --turbo ws2p overrides ws3p while keeping L17-Coda 5.0
+        let (_, mut o) = parse_vec(&["serve", "--turbo", "ws2p"]);
+        apply_fast_defaults(&mut o);
+        assert_eq!(o.turbo, "ws2p");
+        assert!(o.dspark_path.is_some());
+        assert!((o.think_compress - 5.0).abs() < 1e-6);
+        assert!(o.think_compress_coda);
+
+        // Explicit --think-compress 0 disables thinking compression while keeping ws3p
+        let (_, mut o) = parse_vec(&["tui", "--think-compress", "0"]);
+        apply_fast_defaults(&mut o);
+        assert_eq!(o.turbo, "ws3p");
+        assert_eq!(o.think_compress, 0.0);
+        assert!(!o.think_compress_coda);
+
+        // Explicit --spec selects lossless DSpark (not ws3p)
+        let (_, mut o) = parse_vec(&["serve", "--slow", "--spec"]);
+        apply_fast_defaults(&mut o);
+        assert!(o.dspark_path.is_some());
+        assert!(o.turbo.is_empty());
+        assert_eq!(o.think_compress, 0.0);
+
+        // --no-ikv is parsed cleanly for serve
+        let (_, o) = parse_vec(&["serve", "--no-ikv", "--port", "9090"]);
+        assert!(o.no_ikv);
+        assert_eq!(o.port, 9090);
     }
 }

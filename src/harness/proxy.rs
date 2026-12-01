@@ -64,6 +64,7 @@ pub struct ServeOpts {
     pub effort: f32,
     pub sparse: bool,
     pub top_k_pages: usize,
+    pub no_ikv: bool,
     pub no_shadow: bool,
     pub dspark_path: Option<String>,
     pub spec_k: usize,
@@ -352,7 +353,14 @@ pub fn format_health_json(
 
 pub fn format_models_json(created: u64) -> String {
     format!(
-        "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{created},\"owned_by\":\"inkling-ikv\"}}]}}",
+        "{{\"object\":\"list\",\"data\":[{}]}}",
+        format_single_model_json(created)
+    )
+}
+
+pub fn format_single_model_json(created: u64) -> String {
+    format!(
+        "{{\"id\":{},\"object\":\"model\",\"created\":{created},\"owned_by\":\"inkling-ikv\"}}",
         json_escape(MODEL_ID)
     )
 }
@@ -1185,7 +1193,7 @@ fn push_matched_ops(ops: &mut Vec<FramedOp>, segs: Vec<PromptSegment>) {
 struct SharedProxyInfo {
     backend_label: String,
     max_ctx: usize,
-    shadow: Arc<Mutex<ShadowStore>>,
+    shadow: Option<Arc<Mutex<ShadowStore>>>,
     ikv_hits_total: AtomicU64,
     ikv_tokens_saved: AtomicU64,
     req_seq: AtomicU64,
@@ -1476,13 +1484,13 @@ fn execute_proxy_request(
     req: ChatCompletionRequest,
     reply_tx: &Sender<ProxyStreamEvent>,
 ) {
-    // 1. Refresh ShadowStore & build fresh sub-millisecond WorkspaceMatcher
-    let matcher = match shared.shadow.lock() {
-        Ok(mut st) => {
+    // 1. Refresh ShadowStore & build fresh sub-millisecond WorkspaceMatcher (skipped under --no-ikv)
+    let matcher = match shared.shadow.as_ref().and_then(|sh| sh.lock().ok()) {
+        Some(mut st) => {
             let _ = st.scan_workspace();
             WorkspaceMatcher::from_shadow_store(&st)
         }
-        Err(_) => WorkspaceMatcher::empty(),
+        None => WorkspaceMatcher::empty(),
     };
 
     // 2. Reset session cleanly (stateless OpenAI chat completions)
@@ -2033,7 +2041,8 @@ fn handle_http_connection(
         ("GET", "/health") => {
             let (fresh, total) = shared
                 .shadow
-                .lock()
+                .as_ref()
+                .and_then(|sh| sh.lock().ok())
                 .map(|s| {
                     let st = s.stats();
                     (st.fresh, st.total)
@@ -2055,7 +2064,7 @@ fn handle_http_connection(
                 body.as_bytes(),
             );
         }
-        ("GET", "/v1/models") => {
+        ("GET", "/v1/models" | "/models") => {
             let body = format_models_json(now_unix_secs());
             let _ = write_http_response(
                 &mut stream,
@@ -2065,7 +2074,17 @@ fn handle_http_connection(
                 body.as_bytes(),
             );
         }
-        ("POST", "/v1/chat/completions") => {
+        ("GET", p) if p.starts_with("/v1/models/") || p.starts_with("/models/") => {
+            let body = format_single_model_json(now_unix_secs());
+            let _ = write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &[],
+                body.as_bytes(),
+            );
+        }
+        ("POST", "/v1/chat/completions" | "/chat/completions") => {
             let body_str = match req.body_str() {
                 Ok(s) => s,
                 Err(e) => {
@@ -2296,39 +2315,45 @@ fn handle_http_connection(
     }
 }
 
-/// Public entry point for `inkling-ikv serve`.
+/// Public entry point for `inkling-ikv serve` (alias `api`).
 pub fn run_serve(opts: ServeOpts) {
-    let wd_path = PathBuf::from(&opts.workdir);
-    let wd_canon = match std::fs::canonicalize(&wd_path) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("[serve] error: cannot resolve --dir {}: {e}", opts.workdir);
-            std::process::exit(1);
-        }
-    };
-    let shadow_path = match &opts.shadow_dir {
-        Some(s) if !s.trim().is_empty() => PathBuf::from(s),
-        _ => wd_canon.join(".shadow-ikv"),
-    };
+    let shadow_arc = if opts.no_ikv {
+        eprintln!("[serve] .ikv caching & auto-stitching disabled (--no-ikv)");
+        None
+    } else {
+        let wd_path = PathBuf::from(&opts.workdir);
+        let wd_canon = match std::fs::canonicalize(&wd_path) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[serve] error: cannot resolve --dir {}: {e}", opts.workdir);
+                std::process::exit(1);
+            }
+        };
+        let shadow_path = match &opts.shadow_dir {
+            Some(s) if !s.trim().is_empty() => PathBuf::from(s),
+            _ => wd_canon.join(".shadow-ikv"),
+        };
 
-    let mut store = match ShadowStore::open(wd_canon.clone(), shadow_path.clone()) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[serve] shadow store error: {e}");
-            std::process::exit(1);
-        }
+        let mut store = match ShadowStore::open(wd_canon.clone(), shadow_path.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[serve] shadow store error: {e}");
+                std::process::exit(1);
+            }
+        };
+        let st = store.scan_workspace().unwrap_or_else(|e| {
+            eprintln!("[serve] workspace scan warning: {e}");
+            store.stats()
+        });
+        eprintln!(
+            "[serve] workdir: {} ({}/{} fresh .ikv in {})",
+            wd_canon.display(),
+            st.fresh,
+            st.total,
+            shadow_path.display()
+        );
+        Some(Arc::new(Mutex::new(store)))
     };
-    let st = store.scan_workspace().unwrap_or_else(|e| {
-        eprintln!("[serve] workspace scan warning: {e}");
-        store.stats()
-    });
-    eprintln!(
-        "[serve] workdir: {} ({}/{} fresh .ikv in {})",
-        wd_canon.display(),
-        st.fresh,
-        st.total,
-        shadow_path.display()
-    );
 
     if !std::path::Path::new(&opts.model).is_file() {
         eprintln!("[serve] error: model file not found: {}", opts.model);
@@ -2344,12 +2369,11 @@ pub fn run_serve(opts: ServeOpts) {
         }
     };
 
-    let shadow_arc = Arc::new(Mutex::new(store));
     let (job_tx, job_rx) = mpsc::channel::<ProxyJob>();
     let (ready_tx, ready_rx) = mpsc::channel::<(usize, String)>();
     let req_urgent = Arc::new(AtomicBool::new(false));
     let req_urgent_actor = Arc::clone(&req_urgent);
-    let shadow_actor = Arc::clone(&shadow_arc);
+    let shadow_actor = shadow_arc.clone();
 
     let kv_format = kv_bits_to_format(opts.kv_bits);
     let worker_cfg = WorkerConfig {
@@ -2362,8 +2386,8 @@ pub fn run_serve(opts: ServeOpts) {
         max_new: 4096,
         temp: crate::harness::INKLING_DEFAULT_TEMP,
         top_p: crate::harness::INKLING_DEFAULT_TOP_P,
-        no_shadow: opts.no_shadow,
-        no_ikv: false,
+        no_shadow: opts.no_shadow || opts.no_ikv,
+        no_ikv: opts.no_ikv,
         sparse: opts.sparse,
         top_k_pages: opts.top_k_pages,
         no_tools: false,
@@ -2392,7 +2416,7 @@ pub fn run_serve(opts: ServeOpts) {
             let eng = Engine::load(&worker_cfg.model, eng_ctx);
             eng.set_loopcd(worker_cfg.loopcd);
             let tk = Tokenizer::load(&eng.g);
-            super::worker::apply_think_compress(
+            let tc_tag = super::worker::apply_think_compress(
                 &eng,
                 &tk,
                 worker_cfg.think_compress,
@@ -2445,6 +2469,10 @@ pub fn run_serve(opts: ServeOpts) {
             } else {
                 None
             };
+            if let Some(ref tag) = tc_tag {
+                backend_label.push('+');
+                backend_label.push_str(tag);
+            }
             if worker_cfg.loopcd.is_enabled() {
                 backend_label.push('+');
                 backend_label.push_str(&worker_cfg.loopcd.tag());
@@ -2453,7 +2481,7 @@ pub fn run_serve(opts: ServeOpts) {
             let shared = Arc::new(SharedProxyInfo {
                 backend_label: backend_label.clone(),
                 max_ctx,
-                shadow: Arc::clone(&shadow_actor),
+                shadow: shadow_actor.clone(),
                 ikv_hits_total: AtomicU64::new(0),
                 ikv_tokens_saved: AtomicU64::new(0),
                 req_seq: AtomicU64::new(0),
@@ -2485,6 +2513,14 @@ pub fn run_serve(opts: ServeOpts) {
                 }
 
                 // Priority 2: Preemptible idle `.shadow-ikv/` compilation between requests.
+                let Some(ref shadow_lock) = shadow_actor else {
+                    match job_rx.recv_timeout(Duration::from_millis(80)) {
+                        Ok(j) => pending_job = Some(j),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                    continue;
+                };
                 if worker_cfg.no_shadow {
                     match job_rx.recv_timeout(Duration::from_millis(80)) {
                         Ok(j) => pending_job = Some(j),
@@ -2494,7 +2530,7 @@ pub fn run_serve(opts: ServeOpts) {
                     continue;
                 }
 
-                let next_target = shadow_actor
+                let next_target = shadow_lock
                     .lock()
                     .ok()
                     .and_then(|mut s| s.pop_next_compile());
@@ -2508,7 +2544,7 @@ pub fn run_serve(opts: ServeOpts) {
                 };
 
                 let was_stale = entry.status == ShadowState::Stale;
-                let (abs_path, shadow_dir, prev_ikv_path) = shadow_actor
+                let (abs_path, shadow_dir, prev_ikv_path) = shadow_lock
                     .lock()
                     .map(|s| {
                         (
@@ -2527,7 +2563,7 @@ pub fn run_serve(opts: ServeOpts) {
                 let Some((text, size, mtime_secs, content_hash)) =
                     read_indexable_file(&abs_path, &entry.rel_path)
                 else {
-                    if let Ok(mut s) = shadow_actor.lock() {
+                    if let Ok(mut s) = shadow_lock.lock() {
                         let _ = s.mark_deleted(&entry.rel_path);
                     }
                     continue;
@@ -2535,7 +2571,7 @@ pub fn run_serve(opts: ServeOpts) {
                 let doc_text = format_file_document(&entry.rel_path, &text);
                 let file_toks = tk.encode(&doc_text, false);
                 if file_toks.is_empty() || file_toks.len() + 64 > eng.max_ctx {
-                    if let Ok(mut s) = shadow_actor.lock() {
+                    if let Ok(mut s) = shadow_lock.lock() {
                         let _ = s.mark_error(
                             &entry.rel_path,
                             format!("{} tok > ctx {}", file_toks.len(), eng.max_ctx),
@@ -2567,12 +2603,12 @@ pub fn run_serve(opts: ServeOpts) {
                 }
                 match outcome {
                     Ok(PackOutcome::Preempted) => {
-                        if let Ok(mut s) = shadow_actor.lock() {
+                        if let Ok(mut s) = shadow_lock.lock() {
                             s.mark_requeued(&entry.rel_path, was_stale);
                         }
                     }
                     Ok(PackOutcome::Done(m)) => {
-                        if let Ok(mut s) = shadow_actor.lock() {
+                        if let Ok(mut s) = shadow_lock.lock() {
                             let _ = s.mark_fresh(
                                 &entry.rel_path,
                                 content_hash,
@@ -2591,7 +2627,7 @@ pub fn run_serve(opts: ServeOpts) {
                         );
                     }
                     Err(e) => {
-                        if let Ok(mut s) = shadow_actor.lock() {
+                        if let Ok(mut s) = shadow_lock.lock() {
                             let _ = s.mark_error(&entry.rel_path, e);
                         }
                     }
@@ -2614,7 +2650,10 @@ pub fn run_serve(opts: ServeOpts) {
         .expect("shared proxy info initialized");
 
     eprintln!(
-        "[serve] listening on http://{bind_addr} | backend={backend_label} | ctx={max_ctx} | endpoints: GET /health, GET /v1/models, POST /v1/chat/completions"
+        "[serve] OpenAI API ready on http://{bind_addr}/v1 | model={MODEL_ID} | backend={backend_label} | ctx={max_ctx}"
+    );
+    eprintln!(
+        "[serve] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions"
     );
 
     for stream_res in listener.incoming() {

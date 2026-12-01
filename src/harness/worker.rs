@@ -503,18 +503,47 @@ const DEFAULT_THINK_COMPRESS_DIR: &str =
 const DEFAULT_THINK_EXP_BIAS_PATH: &str =
     "/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_eff_exp_bias.f32";
 
+/// Resolve a model sidecar asset portably across release bundles and dev checkouts:
+/// `<exe_dir>/models/<name>` -> `<exe_dir>/<name>` -> `./models/<name>` ->
+/// `../inkling-engine/models/<name>` -> `~/.inkling/models/<name>` -> `legacy_abs`.
+pub(crate) fn resolve_model_asset(filenames: &[&str], legacy_abs: &str) -> String {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.join("models"));
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    dirs.push(std::path::PathBuf::from("models"));
+    dirs.push(std::path::PathBuf::from("../inkling-engine/models"));
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join(".inkling/models"));
+    }
+    for dir in dirs {
+        for name in filenames {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand.to_string_lossy().to_string();
+            }
+        }
+    }
+    legacy_abs.to_string()
+}
+
 /// Load opt-in Mechanistic Thinking-Only `L17` Effort/Density-Circuit steering (`0.000000` outside `<|content_thinking|>`).
+/// Returns a compact telemetry tag (e.g. `L17c(5.0)`) when active.
 pub(crate) fn apply_think_compress(
     eng: &Engine,
     tk: &Tokenizer,
     scale: f32,
     dir_path: Option<&str>,
     coda_only: bool,
-) {
+) -> Option<String> {
     if scale.abs() < 1e-6 {
-        return;
+        return None;
     }
-    let path = dir_path.unwrap_or(DEFAULT_THINK_COMPRESS_DIR);
+    let resolved = resolve_model_asset(&["think_effort_l17.f32"], DEFAULT_THINK_COMPRESS_DIR);
+    let path = dir_path.unwrap_or(&resolved);
     match std::fs::read(path) {
         Ok(bytes) if bytes.len() == inkling::engine::E * 4 => {
             let dir: Vec<f32> = bytes
@@ -535,13 +564,25 @@ pub(crate) fn apply_think_compress(
                 "[spec] enabled Thinking-Only L17 compression ({}, scale={scale:.2}, dir=`{path}`, 0.000% outside thinking)",
                 if coda_only { "L17-Coda" } else { "L17-AllPass" }
             );
+            let tag = if coda_only {
+                format!("L17c({scale:.1})")
+            } else {
+                format!("L17({scale:.1})")
+            };
+            Some(tag)
         }
-        Ok(bytes) => eprintln!(
-            "[spec] warning: think-compress dir `{path}` has {} bytes (expected {}); disabled",
-            bytes.len(),
-            inkling::engine::E * 4
-        ),
-        Err(e) => eprintln!("[spec] warning: cannot read think-compress dir `{path}`: {e}; disabled"),
+        Ok(bytes) => {
+            eprintln!(
+                "[spec] warning: think-compress dir `{path}` has {} bytes (expected {}); disabled",
+                bytes.len(),
+                inkling::engine::E * 4
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("[spec] warning: cannot read think-compress dir `{path}`: {e}; disabled");
+            None
+        }
     }
 }
 
@@ -827,7 +868,14 @@ impl SpecRuntime {
         } else {
             preset_n_pass
         };
-        let patch_path_eff = ws_patch_opt.or(default_patch);
+        let resolved_patch = default_patch.map(|dp| {
+            let fname = std::path::Path::new(dp)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("ws_2pass_p0_loopcd.ipatch");
+            resolve_model_asset(&[fname], dp)
+        });
+        let patch_path_eff = ws_patch_opt.or(resolved_patch.as_deref());
         let mut use_bridge = false;
         let mut eff_skip_p0 = preset_skip_p0;
         let mut ws_pb_bytes: Option<Vec<u8>> = None;
@@ -884,7 +932,9 @@ impl SpecRuntime {
         }
 
         if think_exp_bias.abs() >= 1e-6 {
-            let bp = think_exp_bias_path.unwrap_or(DEFAULT_THINK_EXP_BIAS_PATH);
+            let resolved_bp =
+                resolve_model_asset(&["think_eff_exp_bias.f32"], DEFAULT_THINK_EXP_BIAS_PATH);
+            let bp = think_exp_bias_path.unwrap_or(&resolved_bp);
             let exp_bytes = inkling::engine::N_PHYS * inkling::engine::NEXP * 4;
             match std::fs::read(bp) {
                 Ok(bytes) if bytes.len() == exp_bytes => {
@@ -1968,7 +2018,7 @@ fn run_worker_thread(
     let eng = Engine::load(&cfg.model, eng_ctx);
     eng.set_loopcd(cfg.loopcd);
     let tk = Tokenizer::load(&eng.g);
-    apply_think_compress(
+    let tc_tag = apply_think_compress(
         &eng,
         &tk,
         cfg.think_compress,
@@ -2022,6 +2072,10 @@ fn run_worker_thread(
     } else {
         None
     };
+    if let Some(ref tag) = tc_tag {
+        kv_mode_label.push('+');
+        kv_mode_label.push_str(tag);
+    }
     if cfg.loopcd.is_enabled() {
         kv_mode_label.push('+');
         kv_mode_label.push_str(&cfg.loopcd.tag());
