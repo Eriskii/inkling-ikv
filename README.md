@@ -10,8 +10,9 @@ Compile source files or document archives **once** (offline or while the GPU is 
 
 | Goal | Command | Notes |
 |---|---|---|
-| **Coding agent on a real repo** *(recommended)* | `inkling-ikv tui --dir <repo> --sparse -c 262144 --pool-bits 4 --kv-bits 4 --effort 0.1` | `WHT-KV4` end-to-end (`M9`): `4.5×–54×` faster file reads, zero attribution blur (`6.0/6`), Seatbelt shell sandbox on by default. |
-| **Multi-file document search (read-only)** | `inkling-ikv tui --dir <docs> --sparse -c 262016 --pool-bits 4 --kv-bits 4 --notools` | Exposes only `list_files` + `read_file`. Ingested 20 full essays (`118.1K` tok) in `9.35 s` (`25.5×` faster/byte than Sparse raw; `410 ms` vs `40.7 s` on a 42K-token glossary). |
+| **Coding agent on a real repo** *(recommended)* | `inkling-ikv tui --dir <repo> --sparse -c 262144` | `WHT-KV4` end-to-end is now the default (`--kv-bits 4 --pool-bits 4`): `4.5×–54×` faster reads, zero attribution blur (`6.0/6`), repeat-read dedup, `/diff` + `/undo`, incremental edit-diff `.ikv` patching, Seatbelt sandbox ON. |
+| **Opaque OpenAI `/v1/chat/completions` proxy** | `inkling-ikv serve --dir <repo> --port 8080` | Drop-in local OpenAI endpoint (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` streaming & JSON) that auto-matches workspace files in incoming messages and stitches fresh `.ikv` cartridges transparently. |
+| **Multi-file document search (read-only)** | `inkling-ikv tui --dir <docs> --sparse -c 262016 --notools` | Exposes only `list_files` + `read_file`. Ingested 20 full essays (`118.1K` tok) in `9.35 s` (`25.5×` faster/byte than Sparse raw; `410 ms` vs `40.7 s` on a 42K-token glossary). |
 | **Disk-tight archive / fast gist** | Add `--kv-bits 3` (keep `--pool-bits 4`) | `WHT-K3V2` on disk (`5.25 KiB/tok`, `6.10×` compression). Faster & 35% smaller on SSD, with softer verbatim proper-noun recall (`78/100` vs `89/100` on `KV4`). |
 | **Short cold session (`< 70K`) without `.ikv`** | `inkling-ikv tui --dense -c 128000 --no-ikv` | Dense FP16 wins raw prefill & decode under ~70K when no cartridges exist. |
 | **One-shot cartridge Q&A** | `inkling-ikv pack` + `inkling-ikv read --ikv a.ikv,b.ikv -p "..."` | Mounts and stitches standalone files behind any `--system` prompt at `seam = 0`. |
@@ -25,8 +26,8 @@ Compile source files or document archives **once** (offline or while the GPU is 
 
 | Flag | Codec | Bytes / Token (Global) | Compression vs FP16 | Best For |
 |---|---|---:|---:|---|
-| `--kv-bits 4` | `WHT_KV4` | `8.25 KiB/tok` | `3.88×` | **Recommended** for coding agents & exact entity/quote search (`M9`) |
-| `--kv-bits 3` *(CLI default)* | `WHT_K3V2` | `5.25 KiB/tok` | **`6.10×`** | Archival disk savings & fast topical browsing (`M3`) |
+| `--kv-bits 4` *(CLI default)* | `WHT_KV4` | `8.25 KiB/tok` | `3.88×` | **Default** for coding agents & exact entity/quote search (`M9`) |
+| `--kv-bits 3` | `WHT_K3V2` | `5.25 KiB/tok` | **`6.10×`** | Archival disk savings & fast topical browsing (`M3`) |
 | `--kv-bits 16` | `FP16` | `32.0 KiB/tok` | `1.00×` | Bit-exact roundtrip verification |
 
 ## Build & Usage
@@ -36,14 +37,17 @@ Requires macOS on Apple Silicon with Metal 4 and a sibling checkout of `../inkli
 ```sh
 cargo build --release
 
-# Interactive coding agent (live .shadow-ikv/ idle compiler + Seatbelt sandbox)
-./target/release/inkling-ikv tui --dir /path/to/repo --sparse -c 262144 --pool-bits 4 --kv-bits 4
+# Interactive coding agent (WHT-KV4 default, .shadow-ikv/ incremental compiler, Seatbelt sandbox)
+./target/release/inkling-ikv tui --dir /path/to/repo --sparse -c 262144
+
+# Opaque OpenAI-compatible HTTP proxy (auto-matches workspace files -> stitches .ikv)
+./target/release/inkling-ikv serve --dir /path/to/repo --host 127.0.0.1 --port 8080
 
 # Read-only document search (--notools: list_files + read_file only)
-./target/release/inkling-ikv tui --dir /path/to/docs --sparse -c 262016 --pool-bits 4 --kv-bits 4 --notools
+./target/release/inkling-ikv tui --dir /path/to/docs --sparse -c 262016 --notools
 
 # Pack, inspect, and query standalone .ikv cartridges
-./target/release/inkling-ikv pack -i ../inkling-engine/src/engine.rs -o engine.ikv --kv-bits 4
+./target/release/inkling-ikv pack -i ../inkling-engine/src/engine.rs -o engine.ikv
 ./target/release/inkling-ikv inspect engine.ikv
 ./target/release/inkling-ikv read --ikv engine.ikv,session.ikv -p "How does KV reservation work?"
 
@@ -54,13 +58,14 @@ cargo build --release
 
 ### TUI Harness Commands & Options
 
-Interactive slash commands: `/help`, `/tokens` (Dual Token Telemetry), `/shadow` (`.shadow-ikv/` status), `/pack-now`, `/mount <path>`, `/sparse`, `/dense`, `/sandbox [on|off]`, `/effort <f>`, `/temp <f>`, `/transcript`, `/clear`, `/quit`.
+Interactive slash commands: `/help`, `/tokens` (Dual Token Telemetry), `/shadow` (`.shadow-ikv/` status), `/pack-now`, `/mount <path>`, `/diff` (latest edit diff), `/undo` (LIFO atomic undo + shadow sync), `/sparse`, `/dense`, `/sandbox [on|off]`, `/effort <f>`, `/temp <f>`, `/transcript`, `/clear`, `/quit`.
 
 | Option | Description |
 |---|---|
 | `--dir PATH` / `--shadow PATH` | Workspace root & `.shadow-ikv/` cache path |
+| `--host ADDR` / `--port N` | Bind address & port for `serve` (defaults: `127.0.0.1:8080`) |
 | `--sparse` / `--dense` | Live KV backend (`Kv256k-Sparse` 256K default vs. Dense FP16) |
-| `--kv-bits 3\|4\|16` / `--pool-bits 3\|4` | On-disk `.ikv` codec & live sparse RAM pool codec (default pool `4`) |
+| `--kv-bits 4\|3\|16` / `--pool-bits 4\|3` | On-disk `.ikv` codec & live sparse RAM pool codec (both default `4`) |
 | `--notools` | Read-only mode: expose only `list_files` and `read_file` |
 | `--no-ikv` / `--no-slice-ikv` / `--no-shadow` | Control ablations: disable `.ikv`, disable `sed`/`head`/`tail` slicing, or pause background packing |
 | `--sandbox` / `--no-sandbox` | macOS Seatbelt workdir-only no-net shell jail (default ON) |

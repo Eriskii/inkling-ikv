@@ -3,21 +3,28 @@ mod ikv;
 mod task_bench;
 
 use inkling::engine::Engine;
+use inkling::loopcd::{LoopCdCfg, LoopCdMode};
 use inkling::tokenizer::Tokenizer;
 
 const DEFAULT_MODEL: &str =
     "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
+const DEFAULT_DSPARK: &str =
+    "/Users/eris/Documents/Programming/Projects/inkling-engine/models/mtp.safetensors";
+pub const DEFAULT_KV_BITS: u32 = 4;
+const DEFAULT_SERVE_HOST: &str = "127.0.0.1";
+const DEFAULT_SERVE_PORT: u16 = 8080;
 
 const USAGE: &str = "inkling-ikv - pre-compiled .ikv KV-cache cartridges & instant multi-file stitching for Inkling 2 Mini
 
 usage:
-  inkling-ikv pack -i <file_or_dir> -o <out.ikv> [--kv-bits 3|4|16] [-m MODEL] [-c CTX]
+  inkling-ikv pack -i <file_or_dir> -o <out.ikv> [--kv-bits 4|3|16|43|42|32] [-m MODEL] [-c CTX]
   inkling-ikv read --ikv <a.ikv,b.ikv,...> -p <question> [--system TEXT] [--seam 0] [-n 512] [--temp 0] [-m MODEL] [-c CTX]
   inkling-ikv inspect <file.ikv> [more.ikv...]
   inkling-ikv check [-n 32] [-m MODEL] [-c 8192]
   inkling-ikv task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
-  inkling-ikv tui [--dir PATH] [--shadow PATH] [--sparse|--dense] [--top-k 0] [--kv-bits 3|4|16] [--pool-bits 3|4] [--effort 0.1] [--temp 1.0] [--notools] [--no-ikv] [--no-slice-ikv] [--sandbox|--no-sandbox] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
+  inkling-ikv tui [--dir PATH] [--shadow PATH] [--sparse|--dense] [--spec|--dspark PATH] [--spec-k 0..7] [--top-k 0] [--kv-bits 4|3|16|43|42|32] [--pool-bits 4|3] [--effort 0.1] [--temp 1.0] [--notools] [--no-ikv] [--no-slice-ikv] [--sandbox|--no-sandbox] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
   inkling-ikv harness [same options as tui]
+  inkling-ikv serve [--dir PATH] [--shadow PATH] [--port 8080] [--host 127.0.0.1] [--sparse|--dense] [--spec|--dspark PATH] [--spec-k 0..7] [--top-k 0] [--kv-bits 4|3|16|43|42|32] [--pool-bits 4|3] [--effort 0.1] [--no-shadow] [-c 262144] [-m MODEL]
 
 commands:
   pack        pre-compile a file or directory into a 4 KiB-aligned .ikv KV cartridge
@@ -27,22 +34,25 @@ commands:
   task-bench  run the 25-task long-context graded benchmark (FP16 Raw vs IKV-K3V2 vs Kv256k-Sparse)
   tui         launch interactive coding-agent TUI harness with live .shadow-ikv/ idle compiler
   harness     alias for `tui`
+  serve       launch opaque local OpenAI-compatible HTTP proxy (/v1/chat/completions) with auto .ikv stitching
 
 options:
   -i, --in PATH          input file or directory (pack), or .ikv path (inspect)
   -o, --out PATH         output .ikv cartridge path (pack)
-  --dir PATH             workspace root directory for tui/harness (default: .)
-  --shadow PATH          shadow .ikv directory for tui/harness (default: <dir>/.shadow-ikv)
+  --dir PATH             workspace root directory for tui/harness/serve (default: .)
+  --shadow PATH          shadow .ikv directory for tui/harness/serve (default: <dir>/.shadow-ikv)
+  --host ADDR            bind host for serve (default: 127.0.0.1)
+  --port PORT            bind port for serve (default: 8080)
   --notools              read-only mode: allow ONLY list_files and read_file (no search/edit/write/delete/shell)
   --no-ikv               disable all .ikv caching, background packing & mounting (raw text prefill only)
   --no-slice-ikv         disable .ikv range-slicing for sed/head/tail/cat & large ranged read_file (keep whole-file .ikv)
   --sandbox              run shell commands in macOS Seatbelt jail (workdir-only, no-net; default ON on macOS)
   --no-sandbox           disable OS sandbox & require interactive approval for shell commands
   --strict-edits-only    prompt for read_file/list_files/search_files & delete_file too (tui/harness)
-  --no-shadow            disable idle background .shadow-ikv/ compilation (tui/harness)
+  --no-shadow            disable idle background .shadow-ikv/ compilation (tui/harness/serve)
   --plain                use line-based non-TUI REPL fallback (tui/harness)
-  --kv-bits 3|4|16       on-disk .ikv KV codec: 3 = WHT_K3V2 (default, 6.1x), 4 = WHT_KV4 (3.9x), 16 = exact FP16
-  --pool-bits 3|4        in-RAM Kv256k-Sparse pool codec: 4 = WHT_KV4 (default, prevents K3V2 double-quant!), 3 = WHT_K3V2
+  --kv-bits 4|3|16|43|42|32  on-disk .ikv KV codec: 4 = WHT_KV4 (default, 3.9x), 43 = WHT_DELTA43 (4.4x), 42 = WHT_DELTA42 (5.1x), 32 = WHT_DELTA32 (6.1x), 3 = WHT_K3V2 (6.1x), 16 = exact FP16
+  --pool-bits 4|3        in-RAM Kv256k-Sparse pool codec: 4 = WHT_KV4 (default, prevents K3V2 double-quant!), 3 = WHT_K3V2
   --ikv PATH[,PATH...]   comma-separated (or repeatable) .ikv cartridges to mount & stitch (read)
   -p, --prompt TEXT      question / prompt suffix (read)
   -f, --file PATH        read prompt text from a file (read)
@@ -52,14 +62,25 @@ options:
   --temp T               sampling temperature (tui: default 1.0 = Inkling preferred; read: default 0 = greedy)
   --top-p P              nucleus sampling top-p for tui (default 0.95)
   --greedy               same as --temp 0
-  --sparse               use Kv256k-Sparse backend (default in tui: 256K ctx, WHT-K3V2 + WHT-2bit-sketch + Tiered-SWA)
-  --dense                use legacy Dense FP16 KV backend in tui (32K default ctx)
-  --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%; tui: 0 = auto [128@64-tok / 64@128-tok])
-  --effort F             thinking effort level (task-bench: 0.0; tui/harness: 0.1)
+  --sparse               use Kv256k-Sparse backend (default in tui/serve: 256K ctx, WHT-KV4 + WHT-2bit-sketch + Tiered-SWA)
+  --dense                use legacy Dense FP16 KV backend in tui/serve (32K default ctx)
+  --spec                 enable lossless DSpark + .ikv-SAM speculative decoding (default models/mtp.safetensors)
+  --dspark PATH          path to DSpark mtp.safetensors drafter for tui/serve (implies --spec)
+  --spec-k N             speculative draft tokens per step: 0 = M5 Pro cost-aware auto (default), 1..=7 = fixed
+  --turbo MODE           opt-in Turbo / LoopCD Weight-Space preset: lossless | clean | ws-clean | ws3p | ws3p-lcd | ws2p | ws2p-exact | safe | balanced | fast | max (implies --spec)
+  --ws-patch PATH        opt-in LoopCD-calibrated weight-space .ipatch sidecar (implies --spec)
+  --n-pass N             decode loop pass override (1..=3; default 3 or preset)
+  --loop-cd MODE         opt-in LoopCD (Loop-wise Contrastive Decoding): off | hidden | logits | adaptive (default off)
+  --loop-cd-omega F      LoopCD contrast strength omega / omega_max (default 0.5)
+  --loop-cd-alpha F      LoopCD Adaptive Plausibility Constraint alpha in [0,1) (default 0.0; 0.1 = APC)
+  --loop-cd-pass N       LoopCD reference (weak) recurrent loop pass 0..N_PASS-2 (default 0 = Pass 1 of 3)
+  --loop-cd-no-coda      skip 6-layer coda readout for z_ref in logits/adaptive mode (faster direct-head contrast)
+  --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%; tui/serve: 0 = auto [128@64-tok / 64@128-tok])
+  --effort F             thinking effort level (task-bench: 0.0; tui/harness/serve: 0.1)
   --json PATH            JSON report path for task-bench (default /tmp/inkling_task_bench_results.json)
   --with-kv4             also evaluate WHT-KV4 .ikv mode in task-bench
   -m, --model PATH       GGUF model file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -c, --ctx N            context length (default 16384; check: 8192; tui: 262144 sparse / 32768 dense; task-bench: 36864)
+  -c, --ctx N            context length (default 16384; check: 8192; tui/serve: 262144 sparse / 32768 dense; task-bench: 36864)
   -h, --help             show this help message
   -V, --version          print version";
 
@@ -88,6 +109,8 @@ struct Opts {
     with_kv4: bool,
     dir: String,
     shadow_dir: Option<String>,
+    host: String,
+    port: u16,
     strict_edits_only: bool,
     sandbox: bool,
     no_tools: bool,
@@ -96,6 +119,12 @@ struct Opts {
     no_shadow: bool,
     plain: bool,
     sparse: bool,
+    dspark_path: Option<String>,
+    spec_k: usize,
+    turbo: String,
+    ws_patch: Option<String>,
+    n_pass: usize,
+    loopcd: LoopCdCfg,
     positional: Vec<String>,
 }
 
@@ -118,7 +147,7 @@ fn parse() -> (String, Opts) {
         ctx_set: false,
         in_path: String::new(),
         out_path: String::new(),
-        kv_bits: 3,
+        kv_bits: DEFAULT_KV_BITS,
         pool_bits: 4,
         ikv_files: Vec::new(),
         prompt: String::new(),
@@ -137,6 +166,8 @@ fn parse() -> (String, Opts) {
         with_kv4: false,
         dir: ".".to_string(),
         shadow_dir: None,
+        host: DEFAULT_SERVE_HOST.to_string(),
+        port: DEFAULT_SERVE_PORT,
         strict_edits_only: false,
         sandbox: harness::sandbox::sandbox_exec_available(),
         no_tools: false,
@@ -145,6 +176,12 @@ fn parse() -> (String, Opts) {
         no_shadow: false,
         plain: false,
         sparse: true,
+        dspark_path: None,
+        spec_k: 0,
+        turbo: String::new(),
+        ws_patch: None,
+        n_pass: 0,
+        loopcd: LoopCdCfg::off(),
         positional: Vec::new(),
     };
 
@@ -176,10 +213,17 @@ fn parse() -> (String, Opts) {
             "-i" | "--in" => o.in_path = val(&a),
             "-o" | "--out" => o.out_path = val(&a),
             "--kv-bits" => {
-                o.kv_bits = val(&a).parse().unwrap_or_else(|_| {
+                let v: u32 = val(&a).parse().unwrap_or_else(|_| {
                     eprintln!("error: invalid integer for --kv-bits");
                     std::process::exit(2);
                 });
+                if !matches!(v, 4 | 3 | 16 | 43 | 42 | 32) {
+                    eprintln!(
+                        "error: unsupported --kv-bits {v} (expected 4, 3, 16, 43, 42, or 32)"
+                    );
+                    std::process::exit(2);
+                }
+                o.kv_bits = v;
             }
             "--pool-bits" => {
                 o.pool_bits = val(&a).parse().unwrap_or_else(|_| {
@@ -255,6 +299,13 @@ fn parse() -> (String, Opts) {
             "--with-kv4" => o.with_kv4 = true,
             "--dir" => o.dir = val(&a),
             "--shadow" => o.shadow_dir = Some(val(&a)),
+            "--host" => o.host = val(&a),
+            "--port" => {
+                o.port = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid port for --port");
+                    std::process::exit(2);
+                });
+            }
             "--notools" | "--no-tools" => o.no_tools = true,
             "--no-ikv" | "--noikv" => o.no_ikv = true,
             "--no-slice-ikv" | "--noslice" => o.no_slice_ikv = true,
@@ -265,6 +316,60 @@ fn parse() -> (String, Opts) {
             "--plain" => o.plain = true,
             "--sparse" => o.sparse = true,
             "--dense" => o.sparse = false,
+            "--spec" => o.dspark_path = Some(DEFAULT_DSPARK.to_string()),
+            "--dspark" => o.dspark_path = Some(val(&a)),
+            "--turbo" => {
+                o.turbo = val(&a);
+                if o.dspark_path.is_none() {
+                    o.dspark_path = Some(DEFAULT_DSPARK.to_string());
+                }
+            }
+            "--ws-patch" | "--wspatch" => {
+                o.ws_patch = Some(val(&a));
+                if o.dspark_path.is_none() {
+                    o.dspark_path = Some(DEFAULT_DSPARK.to_string());
+                }
+            }
+            "--n-pass" | "--npass" => {
+                o.n_pass = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid integer for {a}");
+                    std::process::exit(2);
+                });
+            }
+            "--spec-k" => {
+                o.spec_k = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid integer for --spec-k");
+                    std::process::exit(2);
+                });
+            }
+            "--loop-cd" | "--loopcd" => {
+                let s = val(&a);
+                o.loopcd.mode = LoopCdMode::parse(&s).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                });
+            }
+            "--loop-cd-omega" | "--loopcd-omega" => {
+                o.loopcd.omega = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid float for {a}");
+                    std::process::exit(2);
+                });
+            }
+            "--loop-cd-alpha" | "--loopcd-alpha" => {
+                o.loopcd.alpha = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid float for {a}");
+                    std::process::exit(2);
+                });
+            }
+            "--loop-cd-pass" | "--loopcd-pass" => {
+                o.loopcd.ref_pass = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid integer for {a}");
+                    std::process::exit(2);
+                });
+            }
+            "--loop-cd-no-coda" | "--loopcd-no-coda" => {
+                o.loopcd.use_coda = false;
+            }
             s if s.starts_with('-') => {
                 eprintln!("error: unknown option {s}\n\n{USAGE}");
                 std::process::exit(2);
@@ -306,6 +411,7 @@ fn main() {
                 std::process::exit(2);
             }
             let eng = Engine::load(&o.model, o.ctx);
+            eng.set_loopcd(o.loopcd.sanitized());
             let tk = Tokenizer::load(&eng.g);
             let max_new = if o.n_set { o.n } else { 512 };
             ikv::run_kv_read(
@@ -402,8 +508,53 @@ fn main() {
                 plain: o.plain,
                 sparse: o.sparse,
                 top_k_pages: o.top_k,
+                dspark_path: o.dspark_path,
+                spec_k: o.spec_k,
+                turbo: o.turbo,
+                ws_patch: o.ws_patch,
+                n_pass: o.n_pass,
+                loopcd: o.loopcd.sanitized(),
             };
             harness::run_harness(h_opts);
+        }
+        "serve" => {
+            let ctx = if o.ctx_set {
+                o.ctx
+            } else if o.sparse {
+                262144
+            } else {
+                32768
+            };
+            let effort = if o.effort_set { o.effort } else { 0.1 };
+            let workdir = if o.dir != "." {
+                o.dir
+            } else if let Some(first) = o.positional.first() {
+                first.clone()
+            } else {
+                ".".to_string()
+            };
+            let s_opts = harness::proxy::ServeOpts {
+                workdir,
+                shadow_dir: o.shadow_dir,
+                host: o.host,
+                port: o.port,
+                model: o.model,
+                ctx,
+                ctx_set: o.ctx_set,
+                kv_bits: o.kv_bits,
+                pool_bits: o.pool_bits,
+                effort,
+                sparse: o.sparse,
+                top_k_pages: o.top_k,
+                no_shadow: o.no_shadow,
+                dspark_path: o.dspark_path,
+                spec_k: o.spec_k,
+                turbo: o.turbo,
+                ws_patch: o.ws_patch,
+                n_pass: o.n_pass,
+                loopcd: o.loopcd.sanitized(),
+            };
+            harness::proxy::run_serve(s_opts);
         }
         other => {
             eprintln!("error: unknown command '{other}'\n\n{USAGE}");
