@@ -4,12 +4,9 @@ mod task_bench;
 
 use inkling::engine::Engine;
 use inkling::loopcd::{LoopCdCfg, LoopCdMode};
+use inkling::models;
 use inkling::tokenizer::Tokenizer;
 
-const DEFAULT_MODEL: &str =
-    "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
-const DEFAULT_DSPARK: &str =
-    "/Users/eris/Documents/Programming/Projects/inkling-engine/models/mtp.safetensors";
 pub const DEFAULT_KV_BITS: u32 = 4;
 const DEFAULT_SERVE_HOST: &str = "127.0.0.1";
 const DEFAULT_SERVE_PORT: u16 = 8080;
@@ -21,6 +18,7 @@ usage:
   inkling-ikv harness [same options as tui]
   inkling-ikv serve [--fast|--slow] [--port 8080] [--host 127.0.0.1] [--dir PATH] [--shadow PATH] [--sparse|--dense] [--effort 0.1] [--no-ikv] [--no-shadow] [-c 262144] [-m MODEL]
   inkling-ikv api [alias for `serve`]
+  inkling-ikv download [--slow]
   inkling-ikv pack -i <file_or_dir> -o <out.ikv> [--kv-bits 4|3|16|43|42|32] [-m MODEL] [-c CTX]
   inkling-ikv read --ikv <a.ikv,b.ikv,...> -p <question> [--system TEXT] [--seam 0] [-n 512] [--temp 0] [-m MODEL] [-c CTX]
   inkling-ikv inspect <file.ikv> [more.ikv...]
@@ -32,11 +30,19 @@ commands:
   harness     alias for `tui`
   serve       launch local OpenAI-compatible HTTP API (http://127.0.0.1:8080/v1 -> /v1/models, /v1/chat/completions; --fast ON by default)
   api         alias for `serve`
+  download    pre-download Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB) & mtp.safetensors (606 MiB) into ~/.inkling/models/
+  setup       alias for `download`
   pack        pre-compile a file or directory into a 4 KiB-aligned .ikv KV cartridge
   read        mount & stitch one or more .ikv cartridges and answer a question immediately
   inspect     inspect .ikv header metadata, sections & compression stats (< 1 ms, no model needed)
   check       run GPU roundtrip parity & 3-file multi-cartridge stitching verification
   task-bench  run the 25-task long-context graded benchmark (FP16 Raw vs IKV-K3V2 vs Kv256k-Sparse)
+
+models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_DIR):
+  Base GGUF:  Inkling-2-Mini-Q4_K_M.gguf  (16.3 GiB; also auto-detected in LM Studio cache & ./models/)
+  DSpark MTP: mtp.safetensors             (606 MiB; required for --fast/--spec, auto-downloaded on first run)
+  L17 vector: built into the binary       (override with --think-compress-dir PATH or models/think_effort_l17.f32)
+  Env vars:   INKLING_MODELS_DIR=<dir>    custom model folder | INKLING_NO_AUTO_DOWNLOAD=1 disable auto-download
 
 options:
   --fast                 flagship faster interp'd preset (DEFAULT ON for tui/harness/serve/api):
@@ -96,6 +102,7 @@ options:
 
 struct Opts {
     model: String,
+    model_set: bool,
     ctx: usize,
     ctx_set: bool,
     in_path: String,
@@ -132,6 +139,7 @@ struct Opts {
     fast: bool,
     spec_explicit: bool,
     dspark_path: Option<String>,
+    dspark_set: bool,
     spec_k: usize,
     turbo: String,
     ws_patch: Option<String>,
@@ -146,11 +154,11 @@ struct Opts {
     positional: Vec<String>,
 }
 
-fn default_dspark_path() -> String {
-    harness::worker::resolve_model_asset(
-        &["mtp.safetensors", "dspark-intuit-mtp.safetensors"],
-        DEFAULT_DSPARK,
-    )
+fn default_dspark_placeholder() -> String {
+    models::find_default_dspark()
+        .unwrap_or_else(|| models::canonical_models_dir().join(models::DSPARK_MTP_NAME))
+        .to_string_lossy()
+        .to_string()
 }
 
 /// Apply the `--fast` preset (default ON for `tui`/`harness`/`serve`/`api`; negated by `--slow`)
@@ -161,7 +169,7 @@ fn apply_fast_defaults(o: &mut Opts) {
         return;
     }
     if !o.spec_explicit {
-        o.dspark_path = Some(default_dspark_path());
+        o.dspark_path = Some(default_dspark_placeholder());
         o.turbo = "ws3p".to_string();
     }
     if !o.think_compress_set {
@@ -170,13 +178,41 @@ fn apply_fast_defaults(o: &mut Opts) {
     }
 }
 
+fn ensure_model_for_run(o: &Opts) -> String {
+    let explicit = if o.model_set {
+        Some(o.model.as_str())
+    } else {
+        None
+    };
+    models::ensure_base_model(explicit).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    })
+}
+
+fn ensure_dspark_for_run(o: &Opts) -> Option<String> {
+    let raw = o.dspark_path.as_deref()?;
+    let explicit = if o.dspark_set { Some(raw) } else { None };
+    match models::ensure_dspark_model(explicit) {
+        Ok(p) => Some(p),
+        Err(e) if o.dspark_set => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("[spec] warning: {e}; continuing without speculative decoding");
+            None
+        }
+    }
+}
+
 fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<(String, Opts), String> {
     let mut args = iter.into_iter();
     let cmd = args.next().unwrap_or_else(|| "help".into());
 
-    let home = std::env::var("HOME").unwrap_or_default();
     let mut o = Opts {
-        model: DEFAULT_MODEL.replace('~', &home),
+        model: String::new(),
+        model_set: false,
         ctx: 16384,
         ctx_set: false,
         in_path: String::new(),
@@ -213,6 +249,7 @@ fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<(String, Opts),
         fast: true,
         spec_explicit: false,
         dspark_path: None,
+        dspark_set: false,
         spec_k: 0,
         turbo: String::new(),
         ws_patch: None,
@@ -235,7 +272,10 @@ fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<(String, Opts),
         match a.as_str() {
             "-h" | "--help" => return Ok(("help".to_string(), o)),
             "-V" | "--version" => return Ok(("version".to_string(), o)),
-            "-m" | "--model" => o.model = val(&a)?,
+            "-m" | "--model" => {
+                o.model = val(&a)?;
+                o.model_set = true;
+            }
             "-c" | "--ctx" => {
                 let raw: usize = val(&a)?
                     .parse()
@@ -340,24 +380,26 @@ fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<(String, Opts),
             "--fast" => o.fast = true,
             "--slow" | "--no-fast" => o.fast = false,
             "--spec" => {
-                o.dspark_path = Some(default_dspark_path());
+                o.dspark_path = Some(default_dspark_placeholder());
+                o.dspark_set = false;
                 o.spec_explicit = true;
             }
             "--dspark" => {
                 o.dspark_path = Some(val(&a)?);
+                o.dspark_set = true;
                 o.spec_explicit = true;
             }
             "--turbo" => {
                 o.turbo = val(&a)?;
                 if o.dspark_path.is_none() {
-                    o.dspark_path = Some(default_dspark_path());
+                    o.dspark_path = Some(default_dspark_placeholder());
                 }
                 o.spec_explicit = true;
             }
             "--ws-patch" | "--wspatch" => {
                 o.ws_patch = Some(val(&a)?);
                 if o.dspark_path.is_none() {
-                    o.dspark_path = Some(default_dspark_path());
+                    o.dspark_path = Some(default_dspark_placeholder());
                 }
                 o.spec_explicit = true;
             }
@@ -437,6 +479,24 @@ fn parse() -> (String, Opts) {
 fn main() {
     let (cmd, mut o) = parse();
     match cmd.as_str() {
+        "download" | "setup" => {
+            let model_path = ensure_model_for_run(&o);
+            println!("base model: {model_path}");
+            if o.fast {
+                match models::ensure_dspark_model(if o.dspark_set {
+                    o.dspark_path.as_deref()
+                } else {
+                    None
+                }) {
+                    Ok(p) => println!("dspark mtp: {p}"),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            println!("l17 vector: built-in (override in {}/think_effort_l17.f32)", models::canonical_models_dir().display());
+        }
         "pack" => {
             let in_path = if !o.in_path.is_empty() {
                 o.in_path.as_str()
@@ -450,7 +510,8 @@ fn main() {
                 eprintln!("error: pack requires -o <out.ikv>\n\n{USAGE}");
                 std::process::exit(2);
             }
-            let eng = Engine::load(&o.model, o.ctx);
+            let model_path = ensure_model_for_run(&o);
+            let eng = Engine::load(&model_path, o.ctx);
             let tk = Tokenizer::load(&eng.g);
             ikv::run_kv_pack(&eng, &tk, in_path, &o.out_path, o.kv_bits);
         }
@@ -463,7 +524,8 @@ fn main() {
                 eprintln!("error: read requires -p <question> (or -f <file>)\n\n{USAGE}");
                 std::process::exit(2);
             }
-            let eng = Engine::load(&o.model, o.ctx);
+            let model_path = ensure_model_for_run(&o);
+            let eng = Engine::load(&model_path, o.ctx);
             eng.set_loopcd(o.loopcd.sanitized());
             let tk = Tokenizer::load(&eng.g);
             let max_new = if o.n_set { o.n } else { 512 };
@@ -481,14 +543,16 @@ fn main() {
         "check" => {
             let ctx = if o.ctx_set { o.ctx } else { 8192 };
             let steps = if o.n_set { o.n } else { 32 };
-            let eng = Engine::load(&o.model, ctx);
+            let model_path = ensure_model_for_run(&o);
+            let eng = Engine::load(&model_path, ctx);
             let tk = Tokenizer::load(&eng.g);
             ikv::run_kv_pack_check(&eng, &tk, steps);
         }
         "task-bench" => {
             let ctx = if o.ctx_set { o.ctx } else { 36864 };
             let max_new = if o.n_set { o.n } else { 256 };
-            let eng = Engine::load(&o.model, ctx);
+            let model_path = ensure_model_for_run(&o);
+            let eng = Engine::load(&model_path, ctx);
             let tk = Tokenizer::load(&eng.g);
             let tb_opts = task_bench::TaskBenchOpts {
                 max_new,
@@ -524,6 +588,8 @@ fn main() {
         }
         "tui" | "harness" => {
             apply_fast_defaults(&mut o);
+            let model_path = ensure_model_for_run(&o);
+            let dspark_path = ensure_dspark_for_run(&o);
             let ctx = if o.ctx_set {
                 o.ctx
             } else if o.sparse {
@@ -544,7 +610,7 @@ fn main() {
             let h_opts = harness::HarnessOpts {
                 workdir,
                 shadow_dir: o.shadow_dir,
-                model: o.model,
+                model: model_path,
                 ctx,
                 ctx_set: o.ctx_set,
                 max_new,
@@ -562,7 +628,7 @@ fn main() {
                 plain: o.plain,
                 sparse: o.sparse,
                 top_k_pages: o.top_k,
-                dspark_path: o.dspark_path,
+                dspark_path,
                 spec_k: o.spec_k,
                 turbo: o.turbo,
                 ws_patch: o.ws_patch,
@@ -578,6 +644,8 @@ fn main() {
         }
         "serve" | "api" => {
             apply_fast_defaults(&mut o);
+            let model_path = ensure_model_for_run(&o);
+            let dspark_path = ensure_dspark_for_run(&o);
             let ctx = if o.ctx_set {
                 o.ctx
             } else if o.sparse {
@@ -598,7 +666,7 @@ fn main() {
                 shadow_dir: o.shadow_dir,
                 host: o.host,
                 port: o.port,
-                model: o.model,
+                model: model_path,
                 ctx,
                 ctx_set: o.ctx_set,
                 kv_bits: o.kv_bits,
@@ -608,7 +676,7 @@ fn main() {
                 top_k_pages: o.top_k,
                 no_ikv: o.no_ikv,
                 no_shadow: o.no_shadow,
-                dspark_path: o.dspark_path,
+                dspark_path,
                 spec_k: o.spec_k,
                 turbo: o.turbo,
                 ws_patch: o.ws_patch,

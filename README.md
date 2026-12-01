@@ -90,12 +90,35 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | `--kv-bits 3` | `WHT_K3V2` | `5.25 KiB/tok` | **`6.10×`** | Archival disk savings & fast topical browsing (`M3`) |
 | `--kv-bits 16` | `FP16` | `32.0 KiB/tok` | `1.00×` | Bit-exact roundtrip verification |
 
+## Models & Auto-Download
+
+On first run (or explicitly via `inkling-ikv download`), missing model weights are **automatically downloaded** (resumable via system `curl` with atomic `.part` rename) into **`~/.inkling/models/`**:
+
+| File | Size | Purpose | Auto-Download Source |
+|---|---:|---|---|
+| `Inkling-2-Mini-Q4_K_M.gguf` | `16.3 GiB` | Base model weights | [`lmstudio-community/Inkling-2-Mini-GGUF`](https://huggingface.co/lmstudio-community/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-Q4_K_M.gguf) |
+| `mtp.safetensors` | `606 MiB` | Official DSpark MTP drafter (used by `--fast` / `--spec`) | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/main/mtp.safetensors) |
+| `think_effort_l17.f32` | `9 KiB` | Layer-17 thinking compression vector | **Built directly into the binary** (no download needed) |
+
+**Manual placement:** Drop `Inkling-2-Mini-Q4_K_M.gguf` and `mtp.safetensors` into **`~/.inkling/models/`** (or `./models/` next to the binary). Existing local copies are reused automatically before downloading, in this priority order:
+1. Explicit CLI flags (`-m PATH`, `--dspark PATH`, `--think-compress-dir PATH`)
+2. `$INKLING_MODELS_DIR/` (if set)
+3. `<exe_dir>/models/` and `<exe_dir>/`
+4. `./models/` and `../inkling-engine/models/`
+5. `~/.inkling/models/` *(canonical default)*
+6. LM Studio cache (`~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/` for the base GGUF)
+
+**Controls:** Set `INKLING_MODELS_DIR=/custom/path` to change the cache/download folder, `INKLING_NO_AUTO_DOWNLOAD=1` to disable auto-downloads, or `HF_TOKEN=...` if authenticating with Hugging Face.
+
 ## Build & Usage
 
-Requires macOS on Apple Silicon with Metal 4 and a sibling checkout of `../inkling-engine` (with `models/mtp.safetensors` and `models/think_effort_l17.f32` for `--fast`; if absent, `inkling-ikv` warns and degrades cleanly).
+Requires macOS on Apple Silicon with Metal 4 and a sibling checkout of `../inkling-engine`.
 
 ```sh
 cargo build --release
+
+# Optional: pre-download base GGUF (16.3 GiB) + DSpark drafter (606 MiB) into ~/.inkling/models/
+./target/release/inkling-ikv download
 
 # Interactive coding agent (--fast ON by default: Sparse 256K + WHT-KV4 + WS3P + L17-Coda)
 ./target/release/inkling-ikv tui --dir /path/to/repo
