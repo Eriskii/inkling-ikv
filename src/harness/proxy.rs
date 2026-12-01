@@ -71,6 +71,11 @@ pub struct ServeOpts {
     pub ws_patch: Option<String>,
     pub n_pass: usize,
     pub loopcd: inkling::loopcd::LoopCdCfg,
+    pub think_compress: f32,
+    pub think_compress_dir: Option<String>,
+    pub think_compress_coda: bool,
+    pub think_exp_bias: f32,
+    pub think_exp_bias_path: Option<String>,
 }
 
 // =============================================================================
@@ -2368,6 +2373,11 @@ pub fn run_serve(opts: ServeOpts) {
         ws_patch: opts.ws_patch.clone(),
         n_pass: opts.n_pass,
         loopcd: opts.loopcd,
+        think_compress: opts.think_compress,
+        think_compress_dir: opts.think_compress_dir.clone(),
+        think_compress_coda: opts.think_compress_coda,
+        think_exp_bias: opts.think_exp_bias,
+        think_exp_bias_path: opts.think_exp_bias_path.clone(),
         system_prompt: String::new(),
     };
 
@@ -2382,6 +2392,13 @@ pub fn run_serve(opts: ServeOpts) {
             let eng = Engine::load(&worker_cfg.model, eng_ctx);
             eng.set_loopcd(worker_cfg.loopcd);
             let tk = Tokenizer::load(&eng.g);
+            super::worker::apply_think_compress(
+                &eng,
+                &tk,
+                worker_cfg.think_compress,
+                worker_cfg.think_compress_dir.as_deref(),
+                worker_cfg.think_compress_coda,
+            );
 
             let (mut sparse, max_ctx, mut backend_label) = if worker_cfg.sparse {
                 match init_sparse_backend(&eng, &worker_cfg) {
@@ -2412,6 +2429,8 @@ pub fn run_serve(opts: ServeOpts) {
                     &worker_cfg.turbo,
                     worker_cfg.ws_patch.as_deref(),
                     worker_cfg.n_pass,
+                    worker_cfg.think_exp_bias,
+                    worker_cfg.think_exp_bias_path.as_deref(),
                 ) {
                     Ok(sr) => {
                         backend_label.push('+');

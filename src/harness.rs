@@ -72,6 +72,11 @@ pub struct HarnessOpts {
     pub ws_patch: Option<String>,
     pub n_pass: usize,
     pub loopcd: inkling::loopcd::LoopCdCfg,
+    pub think_compress: f32,
+    pub think_compress_dir: Option<String>,
+    pub think_compress_coda: bool,
+    pub think_exp_bias: f32,
+    pub think_exp_bias_path: Option<String>,
 }
 
 pub fn run_harness(opts: HarnessOpts) {
@@ -217,6 +222,11 @@ pub fn run_harness(opts: HarnessOpts) {
         ws_patch: opts.ws_patch.clone(),
         n_pass: opts.n_pass,
         loopcd: opts.loopcd,
+        think_compress: opts.think_compress,
+        think_compress_dir: opts.think_compress_dir.clone(),
+        think_compress_coda: opts.think_compress_coda,
+        think_exp_bias: opts.think_exp_bias,
+        think_exp_bias_path: opts.think_exp_bias_path.clone(),
         system_prompt: if opts.no_tools {
             build_system_prompt_read_only(&workdir_name)
         } else {

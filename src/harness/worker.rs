@@ -61,6 +61,11 @@ pub struct WorkerConfig {
     pub ws_patch: Option<String>,
     pub n_pass: usize,
     pub loopcd: inkling::loopcd::LoopCdCfg,
+    pub think_compress: f32,
+    pub think_compress_dir: Option<String>,
+    pub think_compress_coda: bool,
+    pub think_exp_bias: f32,
+    pub think_exp_bias_path: Option<String>,
     pub system_prompt: String,
 }
 
@@ -493,6 +498,52 @@ const DEFAULT_WS_3P_PATCH: &str =
     "/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_3pass_loopcd.ipatch";
 const DEFAULT_WS_2P_PATCH: &str =
     "/Users/eris/Documents/Programming/Projects/inkling-engine/models/ws_2pass_p0_loopcd.ipatch";
+const DEFAULT_THINK_COMPRESS_DIR: &str =
+    "/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_effort_l17.f32";
+const DEFAULT_THINK_EXP_BIAS_PATH: &str =
+    "/Users/eris/Documents/Programming/Projects/inkling-engine/models/think_eff_exp_bias.f32";
+
+/// Load opt-in Mechanistic Thinking-Only `L17` Effort/Density-Circuit steering (`0.000000` outside `<|content_thinking|>`).
+pub(crate) fn apply_think_compress(
+    eng: &Engine,
+    tk: &Tokenizer,
+    scale: f32,
+    dir_path: Option<&str>,
+    coda_only: bool,
+) {
+    if scale.abs() < 1e-6 {
+        return;
+    }
+    let path = dir_path.unwrap_or(DEFAULT_THINK_COMPRESS_DIR);
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.len() == inkling::engine::E * 4 => {
+            let dir: Vec<f32> = bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let think_id = tk.encode("<|content_thinking|>", true).last().copied().unwrap_or(0);
+            let end_msg_id = tk.encode("<|end_message|>", true).last().copied().unwrap_or(0);
+            let text_id = tk.encode("<|content_text|>", true).last().copied().unwrap_or(0);
+            eng.set_think_steer_l17_dir(Some(&dir), !coda_only);
+            eng.think_steer_cfg.set(inkling::engine::ThinkSteerCfg {
+                scale,
+                think_id,
+                end_msg_id,
+                text_id,
+            });
+            eprintln!(
+                "[spec] enabled Thinking-Only L17 compression ({}, scale={scale:.2}, dir=`{path}`, 0.000% outside thinking)",
+                if coda_only { "L17-Coda" } else { "L17-AllPass" }
+            );
+        }
+        Ok(bytes) => eprintln!(
+            "[spec] warning: think-compress dir `{path}` has {} bytes (expected {}); disabled",
+            bytes.len(),
+            inkling::engine::E * 4
+        ),
+        Err(e) => eprintln!("[spec] warning: cannot read think-compress dir `{path}`: {e}; disabled"),
+    }
+}
 
 /// Optional speculative decoding runtime (`DSpark` + `.ikv`-aware `DualSamDrafter` + opt-in Turbo & LoopCD Weight-Space presets).
 pub(crate) struct SpecRuntime {
@@ -512,6 +563,7 @@ pub(crate) struct SpecRuntime {
 }
 
 impl SpecRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load(
         eng: &Engine,
         path: &str,
@@ -520,6 +572,8 @@ impl SpecRuntime {
         turbo: &str,
         ws_patch_opt: Option<&str>,
         n_pass_opt: usize,
+        think_exp_bias: f32,
+        think_exp_bias_path: Option<&str>,
     ) -> Result<Self, String> {
         let mut dspark = DSpark::load(eng, path, max_ctx, true)?;
         let mut verify_moe = VerifyMoeOpt::exact();
@@ -827,6 +881,41 @@ impl SpecRuntime {
         } else if dn_q4 {
             eng.init_moe_down_q4_full(true, dn_q4_wht, None, None, None);
             eng.set_moe_down_q4(false);
+        }
+
+        if think_exp_bias.abs() >= 1e-6 {
+            let bp = think_exp_bias_path.unwrap_or(DEFAULT_THINK_EXP_BIAS_PATH);
+            let exp_bytes = inkling::engine::N_PHYS * inkling::engine::NEXP * 4;
+            match std::fs::read(bp) {
+                Ok(bytes) if bytes.len() == exp_bytes => {
+                    let delta: Vec<f32> = bytes
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect();
+                    if let Some(ref b) = ws_pb_bytes {
+                        eng.load_pb_bytes(b);
+                    } else {
+                        eng.restore_pb();
+                    }
+                    for ip in 6..inkling::engine::N_PHYS {
+                        let mut cur = eng.read_pb_f32(eng.layers[ip].exp_bias, inkling::engine::NEXP);
+                        for e in 0..inkling::engine::NEXP {
+                            cur[e] += think_exp_bias * delta[ip * inkling::engine::NEXP + e];
+                        }
+                        eng.patch_pb_f32(eng.layers[ip].exp_bias, &cur);
+                    }
+                    ws_pb_bytes = Some(eng.snapshot_pb());
+                    eng.restore_pb();
+                    eprintln!(
+                        "[spec] enabled 0.00 ms Effort-Expert exp_bias (scale={think_exp_bias:.2}, path=`{bp}`)"
+                    );
+                }
+                Ok(bytes) => eprintln!(
+                    "[spec] warning: think-exp-bias `{bp}` has {} bytes (expected {exp_bytes}); disabled",
+                    bytes.len()
+                ),
+                Err(e) => eprintln!("[spec] warning: cannot read think-exp-bias `{bp}`: {e}; disabled"),
+            }
         }
 
         let eff_k = if spec_k > 0 { spec_k.clamp(1, DS_MAX_SPEC) } else { preset_k };
@@ -1879,6 +1968,13 @@ fn run_worker_thread(
     let eng = Engine::load(&cfg.model, eng_ctx);
     eng.set_loopcd(cfg.loopcd);
     let tk = Tokenizer::load(&eng.g);
+    apply_think_compress(
+        &eng,
+        &tk,
+        cfg.think_compress,
+        cfg.think_compress_dir.as_deref(),
+        cfg.think_compress_coda,
+    );
     let kv_format = kv_bits_to_format(cfg.kv_bits);
 
     let (mut sparse, active_max_ctx, mut kv_mode_label) = if cfg.sparse {
@@ -1910,6 +2006,8 @@ fn run_worker_thread(
             &cfg.turbo,
             cfg.ws_patch.as_deref(),
             cfg.n_pass,
+            cfg.think_exp_bias,
+            cfg.think_exp_bias_path.as_deref(),
         ) {
             Ok(sr) => {
                 kv_mode_label.push('+');

@@ -75,6 +75,11 @@ options:
   --loop-cd-alpha F      LoopCD Adaptive Plausibility Constraint alpha in [0,1) (default 0.0; 0.1 = APC)
   --loop-cd-pass N       LoopCD reference (weak) recurrent loop pass 0..N_PASS-2 (default 0 = Pass 1 of 3)
   --loop-cd-no-coda      skip 6-layer coda readout for z_ref in logits/adaptive mode (faster direct-head contrast)
+  --think-compress F     opt-in Mechanistic Thinking-Only L17 compression scale (0.0 = off, 0.000% outside thinking!)
+  --think-compress-dir P path to [2304] F32 L17 steering vector (default models/think_effort_l17.f32)
+  --think-compress-coda  inject L17 steering at Pass-2 -> Coda only instead of all recurrent passes
+  --think-exp-bias F     opt-in 0.00 ms top-32 Effort-Expert exp_bias scale (0.0 = off; L06..23 decode only)
+  --think-exp-bias-path P path to [24x128] F32 exp_bias delta (default models/think_eff_exp_bias.f32)
   --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%; tui/serve: 0 = auto [128@64-tok / 64@128-tok])
   --effort F             thinking effort level (task-bench: 0.0; tui/harness/serve: 0.1)
   --json PATH            JSON report path for task-bench (default /tmp/inkling_task_bench_results.json)
@@ -125,6 +130,11 @@ struct Opts {
     ws_patch: Option<String>,
     n_pass: usize,
     loopcd: LoopCdCfg,
+    think_compress: f32,
+    think_compress_dir: Option<String>,
+    think_compress_coda: bool,
+    think_exp_bias: f32,
+    think_exp_bias_path: Option<String>,
     positional: Vec<String>,
 }
 
@@ -182,6 +192,11 @@ fn parse() -> (String, Opts) {
         ws_patch: None,
         n_pass: 0,
         loopcd: LoopCdCfg::off(),
+        think_compress: 0.0,
+        think_compress_dir: None,
+        think_compress_coda: false,
+        think_exp_bias: 0.0,
+        think_exp_bias_path: None,
         positional: Vec::new(),
     };
 
@@ -342,6 +357,21 @@ fn parse() -> (String, Opts) {
                     std::process::exit(2);
                 });
             }
+            "--think-compress" => {
+                o.think_compress = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid float for --think-compress");
+                    std::process::exit(2);
+                });
+            }
+            "--think-compress-dir" => o.think_compress_dir = Some(val(&a)),
+            "--think-compress-coda" => o.think_compress_coda = true,
+            "--think-exp-bias" => {
+                o.think_exp_bias = val(&a).parse().unwrap_or_else(|_| {
+                    eprintln!("error: invalid float for --think-exp-bias");
+                    std::process::exit(2);
+                });
+            }
+            "--think-exp-bias-path" => o.think_exp_bias_path = Some(val(&a)),
             "--loop-cd" | "--loopcd" => {
                 let s = val(&a);
                 o.loopcd.mode = LoopCdMode::parse(&s).unwrap_or_else(|e| {
@@ -514,6 +544,11 @@ fn main() {
                 ws_patch: o.ws_patch,
                 n_pass: o.n_pass,
                 loopcd: o.loopcd.sanitized(),
+                think_compress: o.think_compress,
+                think_compress_dir: o.think_compress_dir.clone(),
+                think_compress_coda: o.think_compress_coda,
+                think_exp_bias: o.think_exp_bias,
+                think_exp_bias_path: o.think_exp_bias_path.clone(),
             };
             harness::run_harness(h_opts);
         }
@@ -553,6 +588,11 @@ fn main() {
                 ws_patch: o.ws_patch,
                 n_pass: o.n_pass,
                 loopcd: o.loopcd.sanitized(),
+                think_compress: o.think_compress,
+                think_compress_dir: o.think_compress_dir,
+                think_compress_coda: o.think_compress_coda,
+                think_exp_bias: o.think_exp_bias,
+                think_exp_bias_path: o.think_exp_bias_path,
             };
             harness::proxy::run_serve(s_opts);
         }
