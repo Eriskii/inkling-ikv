@@ -2007,6 +2007,33 @@ fn execute_proxy_request(
     });
 }
 
+/// One SSE chunk carrying all tool calls (OpenAI streaming shape, with `index`).
+pub fn format_sse_tool_calls_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    calls: &[(String, String)],
+) -> String {
+    let tcs: Vec<String> = calls
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, args))| {
+            format!(
+                "{{\"index\":{idx},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+                json_escape(&format!("call_{id}_{idx}")),
+                json_escape(name),
+                json_escape(args)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}",
+        json_escape(id),
+        json_escape(model),
+        tcs.join(",")
+    )
+}
+
 fn handle_http_connection(
     mut stream: TcpStream,
     shared: Arc<SharedProxyInfo>,
@@ -2205,6 +2232,7 @@ fn handle_http_connection(
                         ProxyStreamEvent::Done {
                             finish_reason,
                             usage,
+                            native_tool_calls,
                             ..
                         } => {
                             if !headers_sent {
@@ -2213,6 +2241,12 @@ fn handle_http_connection(
                                     usage.ikv_hits,
                                     usage.ikv_tokens_saved,
                                 );
+                            }
+                            if !native_tool_calls.is_empty() {
+                                let tc_chunk = format_sse_tool_calls_chunk(
+                                    &cmpl_id, created, &model_resp, &native_tool_calls,
+                                );
+                                let _ = stream.write_all(format!("data: {tc_chunk}\n\n").as_bytes());
                             }
                             let fin_chunk = format_sse_chunk_json(
                                 &cmpl_id,
@@ -3035,5 +3069,21 @@ mod tests {
         assert!(sse_txt.contains("Content-Type: text/event-stream\r\n"));
         assert!(sse_txt.contains("x-inkling-ikv-hits: 1\r\n"));
         assert!(sse_txt.contains("x-inkling-ikv-tokens: 4096\r\n"));
+    }
+
+    #[test]
+    fn test_format_sse_tool_calls_chunk() {
+        let calls = vec![("get_weather".to_string(), r#"{"city":"Prague"}"#.to_string())];
+        let v = parse_json(&format_sse_tool_calls_chunk("cid", 1, "m", &calls)).unwrap();
+        let tc = v
+            .get("choices")
+            .and_then(|c| match c { JsonValue::Array(a) => a.first(), _ => None })
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("tool_calls"))
+            .unwrap();
+        let JsonValue::Array(tcs) = tc else { panic!("tool_calls is not an array") };
+        let f = tcs[0].get("function").unwrap();
+        assert_eq!(f.get_str_any(&["name"]).unwrap(), "get_weather");
+        assert_eq!(f.get_str_any(&["arguments"]).unwrap(), r#"{"city":"Prague"}"#);
     }
 }
