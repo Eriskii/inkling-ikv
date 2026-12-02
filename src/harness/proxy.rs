@@ -1995,7 +1995,7 @@ fn execute_proxy_request(
     let _ = reply_tx.send(ProxyStreamEvent::Done {
         thinking: dec.full_thinking.trim().to_string(),
         text: dec.full_text.trim().to_string(),
-        native_tool_calls: dec.native_tool_calls,
+        native_tool_calls: normalize_native_tool_calls(dec.native_tool_calls),
         finish_reason: finish_reason.to_string(),
         usage: CompletionUsage {
             prompt_tokens,
@@ -2005,6 +2005,24 @@ fn execute_proxy_request(
             prefilled_tokens,
         },
     });
+}
+
+/// Inkling's native tool-call payload is an envelope `{"name": ..., "args": {...}}`.
+/// OpenAI clients expect `function.arguments` to hold only the args object.
+pub fn normalize_native_tool_calls(calls: Vec<(String, String)>) -> Vec<(String, String)> {
+    calls
+        .into_iter()
+        .map(|(hint, payload)| {
+            let Ok(v) = parse_json(payload.trim()) else { return (hint, payload) };
+            let Some(args) = v.get("args").or_else(|| v.get("arguments")) else { return (hint, payload) };
+            let name = v.get_str_any(&["name"]).filter(|n| !n.is_empty()).unwrap_or(hint);
+            let args = match args {
+                JsonValue::String(s) => s.clone(), // already a JSON string
+                other => json_value_to_string(other),
+            };
+            (name, args)
+        })
+        .collect()
 }
 
 fn handle_http_connection(
@@ -3035,5 +3053,20 @@ mod tests {
         assert!(sse_txt.contains("Content-Type: text/event-stream\r\n"));
         assert!(sse_txt.contains("x-inkling-ikv-hits: 1\r\n"));
         assert!(sse_txt.contains("x-inkling-ikv-tokens: 4096\r\n"));
+    }
+
+    #[test]
+    fn test_normalize_native_tool_calls_unwraps_envelope() {
+        let out = normalize_native_tool_calls(vec![
+            ("get_weather".into(), r#"{"name":"get_weather","args":{"city":"Prague"}}"#.into()),
+            ("".into(), r#"{"name":"bash","args":{"command":"ls -la"}}"#.into()),
+            ("x".into(), r#"{"city":"Brno"}"#.into()), // already plain: untouched
+            ("y".into(), "not json".into()),          // not JSON: untouched
+        ]);
+        assert_eq!(out[0], ("get_weather".into(), r#"{"city":"Prague"}"#.into()));
+        assert_eq!(out[1].0, "bash");
+        assert_eq!(parse_json(&out[1].1).unwrap().get_str_any(&["command"]).unwrap(), "ls -la");
+        assert_eq!(out[2], ("x".into(), r#"{"city":"Brno"}"#.into()));
+        assert_eq!(out[3], ("y".into(), "not json".into()));
     }
 }
