@@ -44,7 +44,6 @@ version = "0.2.1"
 dependencies = [
  "inkling",
  "libc",
- "objc2-metal",
 ]
 
 [[package]]

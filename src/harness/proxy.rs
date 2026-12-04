@@ -17,7 +17,7 @@ use crate::harness::shadow::{read_indexable_file, ShadowState, ShadowStore};
 use crate::harness::telemetry::fmt_tok_compact;
 use crate::harness::tools::{parse_json, JsonValue};
 use crate::harness::worker::{
-    format_effort, init_sparse_backend, resolve_engine_ctx, sparse_max_pinned,
+    format_effort, init_sparse_backend_slots, resolve_engine_ctx, sparse_max_pinned,
     sparse_prefill_with_dspark, SparseBackend, SpecRuntime, StreamDecoder, WorkerConfig,
 };
 use crate::ikv::{
@@ -27,9 +27,10 @@ use crate::ikv::{
 };
 use inkling::dspark;
 use inkling::engine::{Engine, E, EXT};
+use inkling::kv256k::Kv256kSession;
 use inkling::sampler::Sampler;
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::MTLCommandBuffer;
+use inkling::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -38,6 +39,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod compat;
 
 pub const MODEL_ID: &str = "inkling-2-mini";
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -139,6 +142,93 @@ pub fn json_value_to_string(v: &JsonValue) -> String {
     }
 }
 
+/// JSON with the keys of every object sorted and no spaces: what the model's chat template writes for the
+/// tool declarations (`tojson(sort_keys=true, separators=(",", ":"))`).
+pub fn json_value_to_sorted_string(v: &JsonValue) -> String {
+    match v {
+        JsonValue::Array(items) => {
+            let parts: Vec<String> = items.iter().map(json_value_to_sorted_string).collect();
+            format!("[{}]", parts.join(","))
+        }
+        JsonValue::Object(entries) => {
+            let mut es: Vec<(&String, &JsonValue)> = entries.iter().map(|(k, val)| (k, val)).collect();
+            es.sort_by(|a, b| a.0.cmp(b.0));
+            let parts: Vec<String> = es
+                .iter()
+                .map(|(k, val)| format!("{}:{}", json_escape(k), json_value_to_sorted_string(val)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        other => json_value_to_string(other),
+    }
+}
+
+/// The payload of a tool call as the model's chat template writes it into the context:
+/// `{"name":"<function>","args":{...}}`, the arguments with their top-level keys sorted.
+/// `arguments` is the JSON text of the arguments object as a client sends it.
+pub fn native_tool_call_payload(name: &str, arguments: &str) -> String {
+    let args = match parse_json(arguments.trim()) {
+        Ok(JsonValue::Object(entries)) => {
+            let mut es: Vec<(&String, &JsonValue)> = entries.iter().map(|(k, v)| (k, v)).collect();
+            es.sort_by(|a, b| a.0.cmp(b.0));
+            let parts: Vec<String> = es
+                .iter()
+                .map(|(k, v)| format!("{}:{}", json_escape(k), json_value_to_string(v)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        _ => "{}".to_string(),
+    };
+    format!("{{\"name\":{},\"args\":{}}}", json_escape(name), args)
+}
+
+/// A tool call as the model wrote it (`<|message_model|>{hint}<|content_invoke_tool_json|>{payload}`) as a client
+/// expects it: the function name and the JSON text of the arguments alone. The model wraps the arguments as
+/// `{"name":"...","args":{...}}`; `arguments` in place of `args`, a JSON string in place of the object, and
+/// bare arguments are accepted too.
+pub fn client_tool_call(hint: &str, payload: &str) -> (String, String) {
+    let mut trimmed = payload.trim();
+    if let Some(rest) = trimmed.strip_prefix("```json") {
+        trimmed = rest.trim();
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        trimmed = rest.trim();
+    }
+    if let Some(rest) = trimmed.strip_suffix("```") {
+        trimmed = rest.trim();
+    }
+    let hint = hint.trim();
+    let Ok(val) = parse_json(trimmed) else {
+        return (hint.to_string(), if trimmed.is_empty() { "{}".to_string() } else { trimmed.to_string() });
+    };
+    let JsonValue::Object(entries) = &val else {
+        return (hint.to_string(), json_value_to_string(&val));
+    };
+    let name_in = val
+        .get("name")
+        .or_else(|| val.get("tool"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let args = match val.get("args").or_else(|| val.get("arguments")) {
+        Some(obj @ JsonValue::Object(_)) => json_value_to_string(obj),
+        Some(JsonValue::String(inner)) => match parse_json(inner.trim()) {
+            Ok(obj @ JsonValue::Object(_)) => json_value_to_string(&obj),
+            _ => "{}".to_string(),
+        },
+        Some(JsonValue::Null) => "{}".to_string(),
+        _ => {
+            // bare arguments (with or without a name beside them)
+            let rest: Vec<String> = entries
+                .iter()
+                .filter(|(k, _)| !(name_in.is_some() && (k.as_str() == "name" || k.as_str() == "tool")))
+                .map(|(k, v)| format!("{}:{}", json_escape(k), json_value_to_string(v)))
+                .collect();
+            format!("{{{}}}", rest.join(","))
+        }
+    };
+    let name = if hint.is_empty() { name_in.unwrap_or_default() } else { hint.to_string() };
+    (name, args)
+}
+
 // =============================================================================
 // OpenAI Chat Completion Request / Response Models & Serializers
 // =============================================================================
@@ -149,6 +239,18 @@ pub struct ChatMessage {
     pub content: String,
     pub name: Option<String>,
     pub tool_call_id: Option<String>,
+    /// tool calls of an assistant message, as the client sends them back
+    pub tool_calls: Vec<ToolCallRef>,
+    /// the thinking of an assistant message, if the client sends it back (`reasoning_content`)
+    pub reasoning: String,
+}
+
+/// One tool call of an assistant message in the request: `arguments` is the JSON text of the arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallRef {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +263,47 @@ pub struct ChatCompletionRequest {
     pub stream: bool,
     pub effort: f32,
     pub tools_declare_json: Option<String>,
+    /// generation ends before the first of these strings in the answer text (`stop`)
+    pub stop: Vec<String>,
+    /// OpenAI `stream_options.include_usage`: a last chunk with the usage and no choices
+    pub include_usage: bool,
+}
+
+/// OpenAI `tool_calls` of an assistant message: `[{"id", "type": "function", "function": {"name", "arguments"}}]`.
+/// `arguments` is a JSON string there; an object (Ollama) is accepted too.
+pub(crate) fn parse_tool_calls(v: Option<&JsonValue>) -> Vec<ToolCallRef> {
+    let Some(JsonValue::Array(items)) = v else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let func = item.get("function").unwrap_or(item);
+        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let arguments = match func.get("arguments").or_else(|| func.get("input")) {
+            Some(JsonValue::String(s)) => {
+                if s.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    s.clone()
+                }
+            }
+            Some(JsonValue::Null) | None => "{}".to_string(),
+            Some(other) => json_value_to_string(other),
+        };
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("call_{i}"));
+        out.push(ToolCallRef {
+            id,
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    out
 }
 
 fn extract_message_content(val: Option<&JsonValue>) -> String {
@@ -185,16 +328,19 @@ fn extract_message_content(val: Option<&JsonValue>) -> String {
     }
 }
 
+/// A thinking effort as a number. The names are the ones of the model's chat template (its `effort_map`), with
+/// the template's values; the template takes numbers from 0 to 0.99.
 fn parse_effort_value(v: &JsonValue) -> Option<f32> {
     match v {
-        JsonValue::Number(n) if n.is_finite() => Some((*n as f32).clamp(0.0, 1.0)),
+        JsonValue::Number(n) if n.is_finite() => Some((*n as f32).clamp(0.0, 0.99)),
         JsonValue::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "none" | "off" | "0" => Some(0.0),
-            "minimal" | "low" => Some(0.1),
-            "medium" | "med" => Some(0.5),
-            "high" => Some(0.85),
-            "max" | "xhigh" => Some(1.0),
-            other => other.parse::<f32>().ok().map(|f| f.clamp(0.0, 1.0)),
+            "minimal" => Some(0.1),
+            "low" => Some(0.2),
+            "medium" | "med" => Some(0.7),
+            "high" => Some(0.9),
+            "max" | "xhigh" => Some(0.99),
+            other => other.parse::<f32>().ok().map(|f| f.clamp(0.0, 0.99)),
         },
         _ => None,
     }
@@ -221,8 +367,10 @@ fn convert_openai_tools_to_declare_json(tools_val: &JsonValue) -> Option<String>
             .unwrap_or("");
         let params = func
             .get("parameters")
-            .map(json_value_to_string)
-            .unwrap_or_else(|| "{\"type\":\"object\",\"properties\":{}}".to_string());
+            .or_else(|| func.get("input_schema"))
+            .filter(|v| matches!(v, JsonValue::Object(_)))
+            .map(json_value_to_sorted_string)
+            .unwrap_or_else(|| "{}".to_string());
         converted.push(format!(
             "{{\"description\":{},\"name\":{},\"parameters\":{},\"type\":\"function\"}}",
             json_escape(desc),
@@ -266,15 +414,14 @@ pub fn parse_chat_completion_request(
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("messages[{idx}] missing non-empty 'role'"))?;
-        let mut content = extract_message_content(item.get("content"));
-        // Preserve assistant OpenAI `tool_calls` in content if caller sent empty content + tool_calls.
-        if content.is_empty() {
-            if let Some(tc) = item.get("tool_calls") {
-                if !matches!(tc, JsonValue::Null) {
-                    content = json_value_to_string(tc);
-                }
-            }
-        }
+        let content = extract_message_content(item.get("content"));
+        // (an assistant's tool calls are put into the context in the model's own form: see build_framed_ops)
+        let tool_calls = parse_tool_calls(item.get("tool_calls"));
+        let reasoning = item
+            .get("reasoning_content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let name = item
             .get("name")
             .and_then(|v| v.as_str())
@@ -288,6 +435,8 @@ pub fn parse_chat_completion_request(
             content,
             name,
             tool_call_id,
+            tool_calls,
+            reasoning,
         });
     }
 
@@ -312,9 +461,29 @@ pub fn parse_chat_completion_request(
         .or_else(|| root.get("reasoning_effort"))
         .and_then(parse_effort_value)
         .unwrap_or_else(|| default_effort.clamp(0.0, 1.0));
-    let tools_declare_json = root
-        .get("tools")
-        .and_then(convert_openai_tools_to_declare_json);
+    // `tool_choice: "none"`: the model is not told about the tools
+    let tools_off = root.get("tool_choice").and_then(|v| v.as_str()) == Some("none");
+    let tools_declare_json = if tools_off {
+        None
+    } else {
+        root.get("tools")
+            .and_then(convert_openai_tools_to_declare_json)
+    };
+    let stop = match root.get("stop") {
+        Some(JsonValue::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(JsonValue::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let include_usage = root
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     Ok(ChatCompletionRequest {
         model,
@@ -325,6 +494,8 @@ pub fn parse_chat_completion_request(
         stream,
         effort,
         tools_declare_json,
+        stop,
+        include_usage,
     })
 }
 
@@ -335,6 +506,40 @@ pub struct CompletionUsage {
     pub ikv_hits: usize,
     pub ikv_tokens_saved: usize,
     pub prefilled_tokens: usize,
+    /// prompt tokens that were still in the context from the previous request (not read again)
+    pub cached_tokens: usize,
+}
+
+/// The usage object of both response forms.
+pub fn format_usage_json(u: &CompletionUsage) -> String {
+    format!(
+        "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"ikv_hits\":{},\"ikv_tokens_saved\":{},\"prefilled_tokens\":{}}}",
+        u.prompt_tokens,
+        u.completion_tokens,
+        u.prompt_tokens + u.completion_tokens,
+        u.cached_tokens,
+        u.ikv_hits,
+        u.ikv_tokens_saved,
+        u.prefilled_tokens
+    )
+}
+
+/// The `tool_calls` array of a response: `(name, arguments)` pairs with ids made from the response id.
+pub fn format_tool_calls_json(id: &str, calls: &[(String, String)], with_index: bool) -> String {
+    let tcs: Vec<String> = calls
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, args))| {
+            let args = if args.trim().is_empty() { "{}" } else { args.trim() };
+            format!(
+                "{{{}\"id\":\"call_{id}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+                if with_index { format!("\"index\":{idx},") } else { String::new() },
+                json_escape(name.trim()),
+                json_escape(args)
+            )
+        })
+        .collect();
+    format!("[{}]", tcs.join(","))
 }
 
 pub fn format_health_json(
@@ -392,31 +597,43 @@ pub fn format_chat_completion_json(
         msg_fields.push(format!("\"reasoning_content\":{}", json_escape(thinking)));
     }
     if !native_tool_calls.is_empty() {
-        let tcs: Vec<String> = native_tool_calls
-            .iter()
-            .enumerate()
-            .map(|(idx, (name, args))| {
-                format!(
-                    "{{\"id\":\"call_{id}_{idx}\",\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
-                    json_escape(name),
-                    json_escape(args)
-                )
-            })
-            .collect();
-        msg_fields.push(format!("\"tool_calls\":[{}]", tcs.join(",")));
+        msg_fields.push(format!(
+            "\"tool_calls\":{}",
+            format_tool_calls_json(id, native_tool_calls, false)
+        ));
     }
-    let total_tokens = usage.prompt_tokens + usage.completion_tokens;
     format!(
-        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{{}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{total_tokens},\"ikv_hits\":{},\"ikv_tokens_saved\":{},\"prefilled_tokens\":{}}}}}",
+        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{{}}},\"finish_reason\":{}}}],\"usage\":{}}}",
         json_escape(id),
         json_escape(model),
         msg_fields.join(","),
         json_escape(finish_reason),
-        usage.prompt_tokens,
-        usage.completion_tokens,
-        usage.ikv_hits,
-        usage.ikv_tokens_saved,
-        usage.prefilled_tokens
+        format_usage_json(usage)
+    )
+}
+
+/// A streaming chunk that carries the tool calls of the answer (each call whole, in one chunk).
+pub fn format_sse_tool_calls_chunk_json(
+    id: &str,
+    created: u64,
+    model: &str,
+    calls: &[(String, String)],
+) -> String {
+    format!(
+        "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":{}}},\"finish_reason\":null}}]}}",
+        json_escape(id),
+        json_escape(model),
+        format_tool_calls_json(id, calls, true)
+    )
+}
+
+/// The last streaming chunk when the client asked for it (`stream_options.include_usage`): usage, no choices.
+pub fn format_sse_usage_chunk_json(id: &str, created: u64, model: &str, usage: &CompletionUsage) -> String {
+    format!(
+        "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[],\"usage\":{}}}",
+        json_escape(id),
+        json_escape(model),
+        format_usage_json(usage)
     )
 }
 
@@ -446,15 +663,7 @@ pub fn format_sse_chunk_json(
         None => "null".to_string(),
     };
     let usage_tail = match usage {
-        Some(u) => format!(
-            ",\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"ikv_hits\":{},\"ikv_tokens_saved\":{},\"prefilled_tokens\":{}}}",
-            u.prompt_tokens,
-            u.completion_tokens,
-            u.prompt_tokens + u.completion_tokens,
-            u.ikv_hits,
-            u.ikv_tokens_saved,
-            u.prefilled_tokens
-        ),
+        Some(u) => format!(",\"usage\":{}", format_usage_json(u)),
         None => String::new(),
     };
     format!(
@@ -1077,6 +1286,13 @@ fn build_framed_ops(req: &ChatCompletionRequest, matcher: &WorkspaceMatcher) -> 
     }
     let eff_s = format_effort(req.effort);
     let mut emitted_effort = false;
+    // a tool result names its call by id; the model's own form names the function
+    let mut call_names: HashMap<&str, &str> = HashMap::new();
+    for msg in &req.messages {
+        for tc in &msg.tool_calls {
+            call_names.insert(tc.id.as_str(), tc.name.as_str());
+        }
+    }
 
     for msg in &req.messages {
         let is_sys = msg.role == "system" || msg.role == "developer";
@@ -1103,14 +1319,36 @@ fn build_framed_ops(req: &ChatCompletionRequest, matcher: &WorkspaceMatcher) -> 
                 ops.push(FramedOp::SpecialText("<|end_message|>".to_string()));
             }
             "assistant" => {
-                ops.push(FramedOp::SpecialText(
-                    "<|message_model|><|content_text|>".to_string(),
-                ));
-                if !msg.content.is_empty() {
-                    ops.push(FramedOp::RawText(msg.content.clone()));
+                // the turn as the model's chat template writes it: thinking (if the client sent it back), text,
+                // then one message per tool call:
+                // `<|message_model|>{function}<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>`
+                if !msg.reasoning.is_empty() {
+                    ops.push(FramedOp::SpecialText(
+                        "<|message_model|><|content_thinking|>".to_string(),
+                    ));
+                    ops.push(FramedOp::RawText(msg.reasoning.clone()));
+                    ops.push(FramedOp::SpecialText("<|end_message|>".to_string()));
+                }
+                if !msg.content.is_empty() || (msg.tool_calls.is_empty() && msg.reasoning.is_empty()) {
+                    ops.push(FramedOp::SpecialText(
+                        "<|message_model|><|content_text|>".to_string(),
+                    ));
+                    if !msg.content.is_empty() {
+                        ops.push(FramedOp::RawText(msg.content.clone()));
+                    }
+                    ops.push(FramedOp::SpecialText("<|end_message|>".to_string()));
+                }
+                for tc in &msg.tool_calls {
+                    ops.push(FramedOp::SpecialText("<|message_model|>".to_string()));
+                    ops.push(FramedOp::RawText(tc.name.clone()));
+                    ops.push(FramedOp::SpecialText(
+                        "<|content_invoke_tool_json|>".to_string(),
+                    ));
+                    ops.push(FramedOp::RawText(native_tool_call_payload(&tc.name, &tc.arguments)));
+                    ops.push(FramedOp::SpecialText("<|end_message|>".to_string()));
                 }
                 ops.push(FramedOp::SpecialText(
-                    "<|end_message|><|content_model_end_sampling|>".to_string(),
+                    "<|content_model_end_sampling|>".to_string(),
                 ));
             }
             "tool" => {
@@ -1118,11 +1356,17 @@ fn build_framed_ops(req: &ChatCompletionRequest, matcher: &WorkspaceMatcher) -> 
                     .name
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .or(msg.tool_call_id.as_deref())
-                    .unwrap_or("tool");
-                ops.push(FramedOp::SpecialText(format!(
-                    "<|message_tool|>{tool_name}<|content_text|>"
-                )));
+                    .or_else(|| {
+                        msg.tool_call_id
+                            .as_deref()
+                            .and_then(|id| call_names.get(id).copied())
+                    })
+                    .unwrap_or("");
+                ops.push(FramedOp::SpecialText("<|message_tool|>".to_string()));
+                if !tool_name.is_empty() {
+                    ops.push(FramedOp::RawText(tool_name.to_string()));
+                }
+                ops.push(FramedOp::SpecialText("<|content_text|>".to_string()));
                 push_matched_ops(&mut ops, matcher.match_text(&msg.content));
                 ops.push(FramedOp::SpecialText("<|end_message|>".to_string()));
             }
@@ -1197,12 +1441,16 @@ struct SharedProxyInfo {
     ikv_hits_total: AtomicU64,
     ikv_tokens_saved: AtomicU64,
     req_seq: AtomicU64,
+    /// size of the model file (what a model list reports)
+    model_bytes: u64,
 }
 
 enum ProxyStreamEvent {
     PromptReady {
         ikv_hits: usize,
         ikv_tokens_saved: usize,
+        prompt_tokens: usize,
+        cached_tokens: usize,
     },
     Delta {
         thinking: String,
@@ -1221,6 +1469,22 @@ enum ProxyStreamEvent {
 struct ProxyJob {
     req: ChatCompletionRequest,
     reply_tx: Sender<ProxyStreamEvent>,
+    /// only count the tokens of the prompt (the answer is a `Done` with `usage.prompt_tokens`)
+    count_only: bool,
+}
+
+/// The tokens of a prompt as it would be read without cartridges.
+fn count_prompt_tokens(tk: &Tokenizer, req: &ChatCompletionRequest) -> usize {
+    build_framed_ops(req, &WorkspaceMatcher::empty())
+        .iter()
+        .map(|op| match op {
+            FramedOp::SpecialText(s) => tk.encode(s, true).len(),
+            FramedOp::RawText(s) => tk.encode(s, false).len(),
+            FramedOp::MountIkv { matched_text, .. } | FramedOp::MountSlice { matched_text, .. } => {
+                tk.encode(matched_text, false).len()
+            }
+        })
+        .sum()
 }
 
 enum ProxyPrefillFirst {
@@ -1243,6 +1507,8 @@ fn proxy_prefill_tokens(
     mut spec_rt: Option<&mut SpecRuntime>,
     pos: &mut usize,
     sparse_calibrated: &mut bool,
+    // false: the pool keeps the mean of the keys it has (contexts of other conversations are stored with it)
+    recalibrate: bool,
     toks: &[u32],
     logits_end: bool,
     temp: f32,
@@ -1286,7 +1552,9 @@ fn proxy_prefill_tokens(
                 }
                 eng.release_batch();
                 eng.tail.set(prev_tail);
-                sb.pool.calibrate_dc_mean_from_engine(init_len);
+                if recalibrate {
+                    sb.pool.calibrate_dc_mean_from_engine(init_len);
+                }
                 sb.pool.load_session_from_engine(&mut sb.sess, init_len, 0)?;
                 eng.shrink_kv();
                 *sparse_calibrated = true;
@@ -1368,7 +1636,9 @@ fn proxy_prefill_tokens(
             }
             eng.release_batch();
             eng.tail.set(prev_tail);
-            sb.pool.calibrate_dc_mean_from_engine(init_len);
+            if recalibrate {
+                sb.pool.calibrate_dc_mean_from_engine(init_len);
+            }
             sb.pool.load_session_from_engine(&mut sb.sess, init_len, 0)?;
             eng.shrink_kv();
             *sparse_calibrated = true;
@@ -1475,55 +1745,80 @@ fn proxy_prefill_tokens(
     }
 }
 
-fn execute_proxy_request(
-    eng: &Engine,
-    tk: &Tokenizer,
-    mut sparse: Option<&mut SparseBackend<'_>>,
-    mut spec_rt: Option<&mut SpecRuntime>,
-    shared: &Arc<SharedProxyInfo>,
-    req: ChatCompletionRequest,
-    reply_tx: &Sender<ProxyStreamEvent>,
-) {
-    // 1. Refresh ShadowStore & build fresh sub-millisecond WorkspaceMatcher (skipped under --no-ikv)
-    let matcher = match shared.shadow.as_ref().and_then(|sh| sh.lock().ok()) {
-        Some(mut st) => {
-            let _ = st.scan_workspace();
-            WorkspaceMatcher::from_shadow_store(&st)
-        }
-        None => WorkspaceMatcher::empty(),
-    };
+// =============================================================================
+// The prompt as steps, and the context a request leaves for the next one
+// =============================================================================
 
-    // 2. Reset session cleanly (stateless OpenAI chat completions)
-    if let Some(sb) = sparse.as_deref_mut() {
-        sb.pool.reset_session(&mut sb.sess);
-        sb.pool.clear_dc_mean();
+/// A cartridge, or a range of one, as a step of a prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MountKey {
+    path: PathBuf,
+    file_len: u64,
+    whole: bool,
+    t_start: usize,
+    t_end: usize,
+    load_eof: bool,
+}
+
+struct PlanMount {
+    cart: MountedIkv,
+    key: MountKey,
+    /// the tokens of a mounted range (the drafter's index reads them; they are prefilled if the mount fails).
+    /// None for a whole cartridge: its tokens are read from the file when they are needed.
+    range_toks: Option<Vec<u32>>,
+    /// what a whole cartridge stands for, prefilled if the mount fails
+    matched_text: String,
+}
+
+/// One step of putting a prompt into the context. The last step of a plan is always `Toks`.
+enum PlanStep {
+    Toks(Vec<u32>),
+    Mount(Box<PlanMount>),
+}
+
+/// A step as it was carried out (runs of tokens that follow each other are one step).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DoneStep {
+    Toks(Vec<u32>),
+    Mount(MountKey),
+}
+
+fn push_done_toks(done: &mut Vec<DoneStep>, toks: &[u32]) {
+    if toks.is_empty() {
+        return;
+    }
+    if let Some(DoneStep::Toks(last)) = done.last_mut() {
+        last.extend_from_slice(toks);
     } else {
-        eng.reset();
+        done.push(DoneStep::Toks(toks.to_vec()));
     }
-    if let Some(sr) = spec_rt.as_deref_mut() {
-        sr.reset();
+}
+
+/// (`DualSamDrafter::add_static_tokens` puts the sentinel u32::MAX between the runs it is given)
+fn push_static_run(all: &mut Vec<u32>, toks: &[u32]) {
+    if toks.is_empty() {
+        return;
     }
+    if !all.is_empty() {
+        all.push(u32::MAX);
+    }
+    all.extend_from_slice(toks);
+}
 
-    let ops = build_framed_ops(&req, &matcher);
-    let temp = req.temperature.unwrap_or(crate::harness::INKLING_DEFAULT_TEMP);
-    let top_p = req.top_p.unwrap_or(crate::harness::INKLING_DEFAULT_TOP_P);
-
-    let mut pos = 0usize;
-    let mut sparse_calibrated = false;
-    let mut pending_toks: Vec<u32> = Vec::new();
-    let mut prefilled_tokens = 0usize;
-    let mut ikv_hits = 0usize;
-    let mut ikv_tokens_saved = 0usize;
-
-    // 3. Prefill text + transparently stitch matched `.ikv` cartridges & slices!
+/// Turn the framed prompt into steps. Text that a cartridge covers becomes a mount where the cartridge opens and
+/// the range maps to its tokens; everything else is tokens. Nothing is put into the context here.
+fn plan_prompt(eng: &Engine, tk: &Tokenizer, ops: Vec<FramedOp>) -> Vec<PlanStep> {
+    let mut steps: Vec<PlanStep> = Vec::new();
+    let mut pending: Vec<u32> = Vec::new();
+    fn flush(steps: &mut Vec<PlanStep>, pending: &mut Vec<u32>) {
+        if !pending.is_empty() {
+            steps.push(PlanStep::Toks(std::mem::take(pending)));
+        }
+    }
     for op in ops {
         match op {
-            FramedOp::SpecialText(s) => {
-                pending_toks.extend(tk.encode(&s, true));
-            }
-            FramedOp::RawText(s) => {
-                pending_toks.extend(tk.encode(&s, false));
-            }
+            FramedOp::SpecialText(s) => pending.extend(tk.encode(&s, true)),
+            FramedOp::RawText(s) => pending.extend(tk.encode(&s, false)),
             FramedOp::MountIkv {
                 ikv_path,
                 matched_text,
@@ -1532,73 +1827,24 @@ fn execute_proxy_request(
                 let open_res = MountedIkv::open(&p_str)
                     .and_then(|c| c.validate_for_engine(eng).map(|()| c));
                 let Ok(cart) = open_res else {
-                    pending_toks.extend(tk.encode(&matched_text, false));
+                    pending.extend(tk.encode(&matched_text, false));
                     continue;
                 };
-                if !pending_toks.is_empty() {
-                    if let Err(e) = proxy_prefill_tokens(
-                        eng,
-                        sparse.as_deref_mut(),
-                        spec_rt.as_deref_mut(),
-                        &mut pos,
-                        &mut sparse_calibrated,
-                        &pending_toks,
-                        false,
-                        temp,
-                        top_p,
-                    ) {
-                        let _ = reply_tx.send(ProxyStreamEvent::Error(e));
-                        return;
-                    }
-                    prefilled_tokens += pending_toks.len();
-                    pending_toks.clear();
-                }
-
-                let cart_toks_for_sam = if spec_rt.is_some() {
-                    cart.read_all_tokens().ok()
-                } else {
-                    None
+                flush(&mut steps, &mut pending);
+                let key = MountKey {
+                    file_len: std::fs::metadata(&ikv_path).map(|m| m.len()).unwrap_or(0),
+                    path: ikv_path,
+                    whole: true,
+                    t_start: 0,
+                    t_end: cart.n_tokens(),
+                    load_eof: true,
                 };
-                let stitch_res = if let Some(sb) = sparse.as_deref_mut() {
-                    let start_pos = sb.sess.pos;
-                    let res = stitch_ikv_into_kv256k(eng, &mut sb.pool, &mut sb.sess, &cart);
-                    if let Ok(ref st) = res {
-                        let pt = sb.pool.cfg.page_toks;
-                        let max_pinned = sparse_max_pinned(&sb.pool);
-                        let pin_start = start_pos.saturating_sub(16);
-                        let pin_len = (start_pos + 128).min(st.end_pos).saturating_sub(pin_start);
-                        sb.sess
-                            .pin_pos_range_capped(pin_start, pin_len, pt, max_pinned);
-                    }
-                    res
-                } else {
-                    let n_toks = cart.n_tokens();
-                    if pos + n_toks + 128 >= eng.max_ctx {
-                        Err(format!(
-                            "mounting {} ({n_toks} tok) exceeds ctx {}",
-                            cart.header.source_name, eng.max_ctx
-                        ))
-                    } else {
-                        eng.reserve(pos + n_toks + 64, true);
-                        stitch_mounted_ikvs(eng, &[cart], pos, 0)
-                    }
-                };
-                match stitch_res {
-                    Ok(st) => {
-                        if let Some(sr) = spec_rt.as_deref_mut() {
-                            if let Some(ref ct) = cart_toks_for_sam {
-                                sr.sam.add_static_tokens(ct);
-                            }
-                            sr.dspark.reset();
-                        }
-                        pos = st.end_pos;
-                        ikv_hits += 1;
-                        ikv_tokens_saved += st.mounted_tokens;
-                    }
-                    Err(_) => {
-                        pending_toks.extend(tk.encode(&matched_text, false));
-                    }
-                }
+                steps.push(PlanStep::Mount(Box::new(PlanMount {
+                    cart,
+                    key,
+                    range_toks: None,
+                    matched_text,
+                })));
             }
             FramedOp::MountSlice {
                 rel_path,
@@ -1640,7 +1886,7 @@ fn execute_proxy_request(
 
                 let Some((cart, tokens, t_start, mut t_end, lead_toks, mut trail_toks)) = mapped
                 else {
-                    pending_toks.extend(tk.encode(&matched_text, false));
+                    pending.extend(tk.encode(&matched_text, false));
                     continue;
                 };
 
@@ -1660,7 +1906,7 @@ fn execute_proxy_request(
                 }
 
                 let s_len = t_end - t_start;
-                let plan: Option<(usize, bool)> = if t_end == cart.n_tokens() && s_len >= EXT {
+                let slice_plan: Option<(usize, bool)> = if t_end == cart.n_tokens() && s_len >= EXT {
                     Some((t_end, true))
                 } else if s_len > EXT + 128 {
                     Some((t_end - EXT, false))
@@ -1668,110 +1914,541 @@ fn execute_proxy_request(
                     None
                 };
 
-                if let Some((stitch_end, load_eof)) = plan {
-                    pending_toks.extend_from_slice(&lead_toks);
-                    if !pending_toks.is_empty() {
-                        if let Err(e) = proxy_prefill_tokens(
-                            eng,
-                            sparse.as_deref_mut(),
-                            spec_rt.as_deref_mut(),
-                            &mut pos,
-                            &mut sparse_calibrated,
-                            &pending_toks,
-                            false,
-                            temp,
-                            top_p,
-                        ) {
-                            let _ = reply_tx.send(ProxyStreamEvent::Error(e));
-                            return;
-                        }
-                        prefilled_tokens += pending_toks.len();
-                        pending_toks.clear();
-                    }
-
-                    let st_res = if let Some(sb) = sparse.as_deref_mut() {
-                        let start_pos = sb.sess.pos;
-                        let r = stitch_ikv_slice_kv256k(
-                            eng,
-                            &mut sb.pool,
-                            &mut sb.sess,
-                            &cart,
-                            t_start,
-                            stitch_end,
-                            load_eof,
-                        );
-                        if let Ok(ref st) = r {
-                            let pt = sb.pool.cfg.page_toks;
-                            let max_pinned = sparse_max_pinned(&sb.pool);
-                            let pin_start = start_pos.saturating_sub(16);
-                            let pin_len =
-                                (start_pos + 128).min(st.end_pos).saturating_sub(pin_start);
-                            sb.sess
-                                .pin_pos_range_capped(pin_start, pin_len, pt, max_pinned);
-                        }
-                        r
-                    } else {
-                        stitch_ikv_slice_dense(eng, &cart, pos, t_start, stitch_end, load_eof)
+                pending.extend_from_slice(&lead_toks);
+                if let Some((stitch_end, load_eof)) = slice_plan {
+                    flush(&mut steps, &mut pending);
+                    let key = MountKey {
+                        file_len: std::fs::metadata(&ikv_path).map(|m| m.len()).unwrap_or(0),
+                        path: ikv_path,
+                        whole: false,
+                        t_start,
+                        t_end: stitch_end,
+                        load_eof,
                     };
-
-                    match st_res {
-                        Ok(st) => {
-                            if let Some(sr) = spec_rt.as_deref_mut() {
-                                if stitch_end > t_start && stitch_end <= tokens.len() {
-                                    sr.sam.add_static_tokens(&tokens[t_start..stitch_end]);
-                                }
-                                sr.dspark.reset();
-                            }
-                            pos = st.end_pos;
-                            ikv_hits += 1;
-                            ikv_tokens_saved += st.stitched_tokens;
-                            if stitch_end < t_end {
-                                pending_toks.extend_from_slice(&tokens[stitch_end..t_end]);
-                            }
-                            pending_toks.extend_from_slice(&trail_toks);
-                        }
-                        Err(_) => {
-                            pending_toks.extend_from_slice(&tokens[t_start..t_end]);
-                            pending_toks.extend_from_slice(&trail_toks);
-                        }
-                    }
+                    steps.push(PlanStep::Mount(Box::new(PlanMount {
+                        cart,
+                        key,
+                        range_toks: Some(tokens[t_start..stitch_end].to_vec()),
+                        matched_text: String::new(),
+                    })));
+                    pending.extend_from_slice(&tokens[stitch_end..t_end]);
                 } else {
-                    pending_toks.extend_from_slice(&lead_toks);
-                    pending_toks.extend_from_slice(&tokens[t_start..t_end]);
-                    pending_toks.extend_from_slice(&trail_toks);
+                    pending.extend_from_slice(&tokens[t_start..t_end]);
                 }
+                pending.extend_from_slice(&trail_toks);
+            }
+        }
+    }
+    if pending.is_empty() {
+        pending.extend(tk.encode("<|message_model|>", true));
+    }
+    flush(&mut steps, &mut pending);
+    steps
+}
+
+/// Does `plan` begin with everything in `done` (the steps the kept context consists of)? Then the answer is where
+/// the plan goes on: (index of the first step with something left, tokens of that step already in the context).
+/// The last entry of `done` may be the beginning of a longer run of tokens; every other entry must match a whole
+/// step. None also when nothing would be left to do (the kept context never includes a prompt's last token).
+fn match_warm(plan: &[PlanStep], done: &[DoneStep]) -> Option<(usize, usize)> {
+    match_warm_why(plan, done).ok()
+}
+
+/// `match_warm` with the reason when the plan does not begin with the kept context (INK_SERVE_DEBUG prints it).
+fn match_warm_why(plan: &[PlanStep], done: &[DoneStep]) -> Result<(usize, usize), String> {
+    let mut pi = 0usize;
+    let mut at = 0usize; // tokens of the kept context before step `di`
+    for (di, d) in done.iter().enumerate() {
+        let last = di + 1 == done.len();
+        let Some(p) = plan.get(pi) else {
+            return Err(format!("the prompt ends after {at} tokens, the kept context goes on"));
+        };
+        match (d, p) {
+            (DoneStep::Mount(k), PlanStep::Mount(m)) if *k == m.key => {
+                at += k.t_end - k.t_start;
+                pi += 1;
+            }
+            (DoneStep::Toks(dt), PlanStep::Toks(pt)) => {
+                if dt == pt {
+                    at += dt.len();
+                    pi += 1;
+                } else if last && pt.len() > dt.len() && pt[..dt.len()] == dt[..] {
+                    return Ok((pi, dt.len()));
+                } else {
+                    let same = dt.iter().zip(pt.iter()).take_while(|(a, b)| a == b).count();
+                    return Err(format!(
+                        "the tokens differ {} tokens in (step {di}: kept run of {}, prompt run of {}{})",
+                        at + same,
+                        dt.len(),
+                        pt.len(),
+                        if same == dt.len().min(pt.len()) && !last { "; the run ends at a different place" } else { "" }
+                    ));
+                }
+            }
+            (DoneStep::Mount(_), PlanStep::Toks(_)) => return Err(format!("after {at} tokens the kept context has a cartridge, the prompt has text")),
+            (DoneStep::Toks(_), PlanStep::Mount(_)) => return Err(format!("after {at} tokens the kept context has text, the prompt has a cartridge")),
+            (DoneStep::Mount(_), PlanStep::Mount(_)) => return Err(format!("after {at} tokens: a different cartridge or range")),
+        }
+    }
+    if pi < plan.len() {
+        Ok((pi, 0))
+    } else {
+        Err("the prompt is the kept context and nothing more".to_string())
+    }
+}
+
+/// The state of the context that a request can start from: a fork of the pool's session, or the dense engine's
+/// conv state and sliding-window rings (its full-attention K/V below `pos` stays in place).
+enum WarmCkpt {
+    Sparse(Kv256kSession),
+    Dense {
+        snap: (Vec<u8>, Vec<u8>),
+        swa_len: usize,
+        cs_len: usize,
+        swa_cap: usize,
+    },
+}
+
+/// What the last request left: its prompt without the last token, in the context, as a checkpoint.
+/// A request whose prompt begins with these steps restores the checkpoint and reads only the rest.
+struct WarmPrompt {
+    done: Vec<DoneStep>,
+    pos: usize,
+    prompt_tokens: usize,
+    static_toks: Vec<u32>,
+    ckpt: WarmCkpt,
+}
+
+impl WarmPrompt {
+    /// INK_SERVE_REUSE=0: every request starts from an empty context (as upstream's server does).
+    fn enabled() -> bool {
+        std::env::var("INK_SERVE_REUSE").map_or(true, |v| v != "0")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture(
+        eng: &Engine,
+        sparse: Option<&mut SparseBackend<'_>>,
+        sparse_calibrated: bool,
+        pos: usize,
+        done: &[DoneStep],
+        static_toks: &[u32],
+        prompt_tokens: usize,
+        id: usize,
+    ) -> Option<WarmPrompt> {
+        if !Self::enabled() || pos == 0 || done.is_empty() {
+            return None;
+        }
+        let ckpt = match sparse {
+            Some(sb) => {
+                if !sparse_calibrated || sb.sess.pos != pos {
+                    return None;
+                }
+                match sb.pool.fork_session(&sb.sess, id) {
+                    Ok(f) => WarmCkpt::Sparse(f),
+                    Err(e) => {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| eprintln!("[serve] the context is not kept between requests: {e}"));
+                        return None;
+                    }
+                }
+            }
+            None => WarmCkpt::Dense {
+                snap: eng.snapshot(),
+                swa_len: eng.kv_swa.borrow().length(),
+                cs_len: eng.cs.length(),
+                swa_cap: eng.swa_cap.get(),
+            },
+        };
+        Some(WarmPrompt {
+            done: done.to_vec(),
+            pos,
+            prompt_tokens,
+            static_toks: static_toks.to_vec(),
+            ckpt,
+        })
+    }
+
+    /// The dense checkpoint is a copy of two buffers: it fits only while they have the layout they had.
+    fn usable(&self, eng: &Engine, sparse: bool) -> bool {
+        match &self.ckpt {
+            WarmCkpt::Sparse(_) => sparse,
+            WarmCkpt::Dense { swa_len, cs_len, swa_cap, .. } => {
+                !sparse
+                    && eng.kv_swa.borrow().length() == *swa_len
+                    && eng.cs.length() == *cs_len
+                    && eng.swa_cap.get() == *swa_cap
+            }
+        }
+    }
+}
+
+/// The kept contexts, the most recently used last.
+struct WarmSet {
+    entries: Vec<WarmPrompt>,
+}
+
+impl WarmSet {
+    fn new() -> Self {
+        WarmSet { entries: Vec::new() }
+    }
+
+    /// How many conversations are kept. The pool keeps INK_SERVE_KEEP of them (default 2, at most 4): a harness
+    /// sends small requests of its own between the turns of a conversation, and may run two conversations.
+    /// The dense engine has one K/V buffer and keeps one.
+    fn max_entries(sparse: bool) -> usize {
+        if !WarmPrompt::enabled() {
+            0
+        } else if sparse {
+            std::env::var("INK_SERVE_KEEP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).min(4)
+        } else {
+            1
+        }
+    }
+
+    /// A prompt shorter than this (INK_SERVE_KEEP_MIN tokens, default 1024) is not kept: reading it again costs
+    /// little, and keeping it would push a conversation out.
+    fn keep_min() -> usize {
+        std::env::var("INK_SERVE_KEEP_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1024)
+    }
+
+    /// The kept context that covers most of `plan`: (entry, step of the plan to go on with, tokens of it done).
+    fn best(&self, plan: &[PlanStep], eng: &Engine, sparse: bool) -> Option<(usize, usize, usize)> {
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (ei, w) in self.entries.iter().enumerate() {
+            if !w.usable(eng, sparse) {
+                continue;
+            }
+            if let Some((pi, off)) = match_warm(plan, &w.done) {
+                if best.map_or(true, |(bi, _, _)| w.prompt_tokens > self.entries[bi].prompt_tokens) {
+                    best = Some((ei, pi, off));
+                }
+            }
+        }
+        best
+    }
+
+    fn release(w: WarmPrompt, sparse: Option<&mut SparseBackend<'_>>) {
+        if let (WarmCkpt::Sparse(mut ckpt), Some(sb)) = (w.ckpt, sparse) {
+            sb.pool.reset_session(&mut ckpt);
+        }
+    }
+
+    fn release_all(&mut self, mut sparse: Option<&mut SparseBackend<'_>>) {
+        for w in self.entries.drain(..) {
+            Self::release(w, sparse.as_deref_mut());
+        }
+    }
+
+    fn store(&mut self, w: WarmPrompt, mut sparse: Option<&mut SparseBackend<'_>>) {
+        let cap = Self::max_entries(sparse.is_some());
+        if cap == 0 {
+            Self::release(w, sparse);
+            return;
+        }
+        while self.entries.len() >= cap {
+            let old = self.entries.remove(0);
+            Self::release(old, sparse.as_deref_mut());
+        }
+        self.entries.push(w);
+    }
+}
+
+struct PromptOut {
+    first: ProxyPrefillFirst,
+    pos: usize,
+    prefilled_tokens: usize,
+    ikv_hits: usize,
+    ikv_tokens_saved: usize,
+    cached_tokens: usize,
+}
+
+/// Put the prompt of `req` into the context and return what the first generated token comes from.
+///
+/// The prompt is planned as steps first (runs of tokens and cartridge mounts). If it begins with all of a kept
+/// context (a client sends the whole conversation again with every turn), that checkpoint is restored and only
+/// the rest is read; otherwise the context starts empty. The last token of the prompt is a call of its own:
+/// before it, the context is kept as the starting point of the next request.
+#[allow(clippy::too_many_arguments)]
+fn run_prompt(
+    eng: &Engine,
+    tk: &Tokenizer,
+    mut sparse: Option<&mut SparseBackend<'_>>,
+    mut spec_rt: Option<&mut SpecRuntime>,
+    warm: &mut WarmSet,
+    req: &ChatCompletionRequest,
+    matcher: &WorkspaceMatcher,
+    temp: f32,
+    top_p: f32,
+    req_id: usize,
+) -> Result<PromptOut, String> {
+    let plan = plan_prompt(eng, tk, build_framed_ops(req, matcher));
+    let n_steps = plan.len();
+    let reuse = warm.best(&plan, eng, sparse.is_some());
+    if reuse.is_none() && std::env::var("INK_SERVE_DEBUG").is_ok() {
+        // why no kept context fits this prompt
+        for (ei, w) in warm.entries.iter().enumerate() {
+            if let Err(why) = match_warm_why(&plan, &w.done) {
+                eprintln!("[serve] #{req_id} kept context {ei} ({} tok) not used: {why}", w.prompt_tokens);
             }
         }
     }
 
-    // Final prefill pass with logits enabled!
-    if pending_toks.is_empty() {
-        pending_toks.extend(tk.encode("<|message_model|>", true));
+    let mut pos = 0usize;
+    let mut sparse_calibrated = false;
+    let mut prefilled_tokens = 0usize;
+    let mut ikv_hits = 0usize;
+    let mut ikv_tokens_saved = 0usize;
+    let mut cached_tokens = 0usize;
+    let mut done: Vec<DoneStep> = Vec::new();
+    // what the drafter's index of the prompt holds (runs separated by u32::MAX, as the index separates them)
+    let mut static_toks: Vec<u32> = Vec::new();
+    let (start_idx, start_off) = reuse.map_or((0, 0), |(_, pi, off)| (pi, off));
+    if let Some(sr) = spec_rt.as_deref_mut() {
+        sr.reset();
     }
-    let first = match proxy_prefill_tokens(
-        eng,
-        sparse.as_deref_mut(),
-        spec_rt.as_deref_mut(),
-        &mut pos,
-        &mut sparse_calibrated,
-        &pending_toks,
-        true,
-        temp,
-        top_p,
-    ) {
-        Ok(Some(f)) => {
-            prefilled_tokens += pending_toks.len();
+    // The pool has one mean of the keys for all its sessions, taken from the first tokens of a request. A kept
+    // context was stored with it, so it stays as it is while one is kept.
+    let mut recalibrate = false;
+    match reuse {
+        Some((ei, _, _)) => {
+            let w = warm.entries.remove(ei);
+            match w.ckpt {
+                WarmCkpt::Sparse(ckpt) => {
+                    let sb = sparse.as_deref_mut().ok_or("a pool checkpoint without a pool")?;
+                    // the tokens the last answer generated go; the checkpoint becomes the session
+                    sb.pool.reset_session(&mut sb.sess);
+                    sb.sess = ckpt;
+                    sparse_calibrated = true;
+                    pos = sb.sess.pos;
+                }
+                WarmCkpt::Dense { snap, .. } => {
+                    eng.restore(&snap);
+                    pos = w.pos;
+                }
+            }
+            cached_tokens = w.prompt_tokens;
+            done = w.done;
+            static_toks = w.static_toks;
+            if let Some(sr) = spec_rt.as_deref_mut() {
+                if !static_toks.is_empty() {
+                    sr.sam.add_static_tokens(&static_toks);
+                }
+            }
+        }
+        None => {
+            if let Some(sb) = sparse.as_deref_mut() {
+                sb.pool.reset_session(&mut sb.sess);
+                if warm.entries.is_empty() {
+                    sb.pool.clear_dc_mean();
+                    recalibrate = true;
+                }
+            } else {
+                // the dense engine holds one context, and this prompt is written over it
+                warm.entries.clear();
+                eng.reset();
+            }
+        }
+    }
+
+    let keep_static = spec_rt.is_some();
+    let mut carry: Vec<u32> = Vec::new(); // the tokens of a mount that failed: read with the next run instead
+    let mut first: Option<ProxyPrefillFirst> = None;
+    let mut tail: Vec<u32> = Vec::new(); // the end of the prompt, for the drafter's cursors
+    macro_rules! prefill_run {
+        ($toks:expr, $logits:expr) => {{
+            let toks: &[u32] = $toks;
+            let f = proxy_prefill_tokens(
+                eng,
+                sparse.as_deref_mut(),
+                spec_rt.as_deref_mut(),
+                &mut pos,
+                &mut sparse_calibrated,
+                recalibrate,
+                toks,
+                $logits,
+                temp,
+                top_p,
+            )?;
+            prefilled_tokens += toks.len();
+            push_done_toks(&mut done, toks);
+            if keep_static {
+                push_static_run(&mut static_toks, toks);
+            }
+            let keep = tail.len().saturating_sub(64);
+            tail.drain(..keep);
+            tail.extend_from_slice(&toks[toks.len().saturating_sub(32)..]);
             f
+        }};
+    }
+    for (i, step) in plan.into_iter().enumerate() {
+        if i < start_idx {
+            continue;
         }
-        Ok(None) => {
-            let _ = reply_tx.send(ProxyStreamEvent::Error("empty prompt".to_string()));
-            return;
+        match step {
+            PlanStep::Toks(mut toks) => {
+                if i == start_idx && start_off > 0 {
+                    toks.drain(..start_off);
+                }
+                if !carry.is_empty() {
+                    let mut t = std::mem::take(&mut carry);
+                    t.extend_from_slice(&toks);
+                    toks = t;
+                }
+                if i + 1 < n_steps {
+                    prefill_run!(&toks, false);
+                    continue;
+                }
+                let (head, last) = toks.split_at(toks.len() - 1);
+                if !head.is_empty() {
+                    prefill_run!(head, false);
+                }
+                if pos >= WarmSet::keep_min() {
+                    if let Some(w) = WarmPrompt::capture(
+                        eng,
+                        sparse.as_deref_mut(),
+                        sparse_calibrated,
+                        pos,
+                        &done,
+                        &static_toks,
+                        cached_tokens + prefilled_tokens + ikv_tokens_saved,
+                        req_id,
+                    ) {
+                        warm.store(w, sparse.as_deref_mut());
+                    }
+                }
+                first = prefill_run!(last, true);
+            }
+            PlanStep::Mount(m) => {
+                if !carry.is_empty() {
+                    let t = std::mem::take(&mut carry);
+                    prefill_run!(&t, false);
+                }
+                let PlanMount { cart, key, range_toks, matched_text } = *m;
+                let cart_toks_for_sam = if spec_rt.is_some() {
+                    range_toks.clone().or_else(|| cart.read_all_tokens().ok())
+                } else {
+                    None
+                };
+                // (end position, tokens mounted) or the error
+                let stitch_res: Result<(usize, usize), String> = if let Some(sb) = sparse.as_deref_mut() {
+                    let start_pos = sb.sess.pos;
+                    let res = if key.whole {
+                        stitch_ikv_into_kv256k(eng, &mut sb.pool, &mut sb.sess, &cart)
+                            .map(|st| (st.end_pos, st.mounted_tokens))
+                    } else {
+                        stitch_ikv_slice_kv256k(eng, &mut sb.pool, &mut sb.sess, &cart, key.t_start, key.t_end, key.load_eof)
+                            .map(|st| (st.end_pos, st.stitched_tokens))
+                    };
+                    if let Ok((end_pos, _)) = res {
+                        let pt = sb.pool.cfg.page_toks;
+                        let max_pinned = sparse_max_pinned(&sb.pool);
+                        let pin_start = start_pos.saturating_sub(16);
+                        let pin_len = (start_pos + 128).min(end_pos).saturating_sub(pin_start);
+                        sb.sess
+                            .pin_pos_range_capped(pin_start, pin_len, pt, max_pinned);
+                    }
+                    res
+                } else if key.whole {
+                    let n_toks = cart.n_tokens();
+                    if pos + n_toks + 128 >= eng.max_ctx {
+                        Err(format!(
+                            "mounting {} ({n_toks} tok) exceeds ctx {}",
+                            cart.header.source_name, eng.max_ctx
+                        ))
+                    } else {
+                        eng.reserve(pos + n_toks + 64, true);
+                        stitch_mounted_ikvs(eng, &[cart], pos, 0).map(|st| (st.end_pos, st.mounted_tokens))
+                    }
+                } else {
+                    stitch_ikv_slice_dense(eng, &cart, pos, key.t_start, key.t_end, key.load_eof)
+                        .map(|st| (st.end_pos, st.stitched_tokens))
+                };
+                match stitch_res {
+                    Ok((end_pos, n_mounted)) => {
+                        if let Some(sr) = spec_rt.as_deref_mut() {
+                            if let Some(ref ct) = cart_toks_for_sam {
+                                sr.sam.add_static_tokens(ct);
+                                push_static_run(&mut static_toks, ct);
+                            }
+                            sr.dspark.reset();
+                        }
+                        pos = end_pos;
+                        ikv_hits += 1;
+                        ikv_tokens_saved += n_mounted;
+                        done.push(DoneStep::Mount(key));
+                    }
+                    Err(_) => {
+                        carry = match range_toks {
+                            Some(t) => t,
+                            None => tk.encode(&matched_text, false),
+                        };
+                    }
+                }
+            }
         }
+    }
+    let first = first.ok_or("empty prompt")?;
+    if let Some(sr) = spec_rt.as_deref_mut() {
+        // (the last call saw one token: give the cursors the end of the prompt)
+        sr.sam.prime_cursors(&tail[tail.len().saturating_sub(32)..]);
+    }
+    Ok(PromptOut {
+        first,
+        pos,
+        prefilled_tokens,
+        ikv_hits,
+        ikv_tokens_saved,
+        cached_tokens,
+    })
+}
+
+fn execute_proxy_request(
+    eng: &Engine,
+    tk: &Tokenizer,
+    mut sparse: Option<&mut SparseBackend<'_>>,
+    mut spec_rt: Option<&mut SpecRuntime>,
+    shared: &Arc<SharedProxyInfo>,
+    warm: &mut WarmSet,
+    req: ChatCompletionRequest,
+    reply_tx: &Sender<ProxyStreamEvent>,
+) {
+    // 1. Refresh ShadowStore & build fresh sub-millisecond WorkspaceMatcher (skipped under --no-ikv)
+    let matcher = match shared.shadow.as_ref().and_then(|sh| sh.lock().ok()) {
+        Some(mut st) => {
+            let _ = st.scan_workspace();
+            WorkspaceMatcher::from_shadow_store(&st)
+        }
+        None => WorkspaceMatcher::empty(),
+    };
+
+    let temp = req.temperature.unwrap_or(crate::harness::INKLING_DEFAULT_TEMP);
+    let top_p = req.top_p.unwrap_or(crate::harness::INKLING_DEFAULT_TOP_P);
+    let t_req = Instant::now();
+
+    // 2.-4. The prompt goes into the context (see run_prompt). If that fails while contexts of other
+    // conversations are kept, the pool may be full of them: they are let go and the prompt is read once more.
+    let req_id = shared.req_seq.load(Ordering::Relaxed) as usize;
+    let mut res = run_prompt(eng, tk, sparse.as_deref_mut(), spec_rt.as_deref_mut(), warm, &req, &matcher, temp, top_p, req_id);
+    if res.is_err() && !warm.entries.is_empty() {
+        warm.release_all(sparse.as_deref_mut());
+        res = run_prompt(eng, tk, sparse.as_deref_mut(), spec_rt.as_deref_mut(), warm, &req, &matcher, temp, top_p, req_id);
+    }
+    let PromptOut {
+        first,
+        mut pos,
+        prefilled_tokens,
+        ikv_hits,
+        ikv_tokens_saved,
+        cached_tokens,
+    } = match res {
+        Ok(o) => o,
         Err(e) => {
             let _ = reply_tx.send(ProxyStreamEvent::Error(e));
             return;
         }
     };
+    let prompt_ms = t_req.elapsed().as_secs_f64() * 1e3;
 
     if ikv_hits > 0 {
         shared
@@ -1785,6 +2462,8 @@ fn execute_proxy_request(
     let _ = reply_tx.send(ProxyStreamEvent::PromptReady {
         ikv_hits,
         ikv_tokens_saved,
+        prompt_tokens: cached_tokens + prefilled_tokens + ikv_tokens_saved,
+        cached_tokens,
     });
 
     // 4. Autoregressive decode loop (streams directly to SSE when `stream: true`)
@@ -1794,7 +2473,7 @@ fn execute_proxy_request(
         .unwrap_or(eng.max_ctx);
     let req_max = req.max_tokens.unwrap_or(4096);
     let max_gen = req_max.min(active_max_ctx.saturating_sub(pos + 4));
-    let prompt_tokens = prefilled_tokens + ikv_tokens_saved;
+    let prompt_tokens = cached_tokens + prefilled_tokens + ikv_tokens_saved;
 
     if max_gen == 0 {
         let _ = reply_tx.send(ProxyStreamEvent::Done {
@@ -1808,6 +2487,7 @@ fn execute_proxy_request(
                 ikv_hits,
                 ikv_tokens_saved,
                 prefilled_tokens,
+                cached_tokens,
             },
         });
         return;
@@ -1841,12 +2521,34 @@ fn execute_proxy_request(
     };
     let mut n = 1usize;
 
+    // `stop`: the answer text ends before the first stop string. Text that may be the beginning of one is held
+    // back until the next tokens decide.
+    let max_stop = req.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+    let stop_hold = std::cell::RefCell::new(String::new());
+    let stopped = std::cell::Cell::new(false);
     let emit_delta = |t: u32, dec: &mut StreamDecoder| -> bool {
         if t == eos {
             return true;
         }
-        let (dt, dx) = dec.push(tk, t);
-        if !dt.is_empty() || !dx.is_empty() {
+        let (dt, mut dx) = dec.push(tk, t);
+        if max_stop > 0 && !dx.is_empty() {
+            let mut hold = stop_hold.borrow_mut();
+            hold.push_str(&dx);
+            if let Some(cut) = req.stop.iter().filter_map(|s| hold.find(s.as_str())).min() {
+                dx = hold[..cut].to_string();
+                hold.clear();
+                stopped.set(true);
+            } else {
+                let mut keep_from = hold.len().saturating_sub(max_stop - 1);
+                while keep_from < hold.len() && !hold.is_char_boundary(keep_from) {
+                    keep_from += 1;
+                }
+                dx = hold[..keep_from].to_string();
+                let rest = hold[keep_from..].to_string();
+                *hold = rest;
+            }
+        }
+        let alive = if !dt.is_empty() || !dx.is_empty() {
             reply_tx
                 .send(ProxyStreamEvent::Delta {
                     thinking: dt,
@@ -1855,7 +2557,8 @@ fn execute_proxy_request(
                 .is_ok()
         } else {
             true
-        }
+        };
+        alive && !stopped.get()
     };
 
     if let Some(sr) = spec_rt.as_deref_mut() {
@@ -1985,17 +2688,46 @@ fn execute_proxy_request(
     }
 
     dec.finish();
+    let mut full_text = dec.full_text.clone();
+    if stopped.get() {
+        if let Some(cut) = req.stop.iter().filter_map(|s| full_text.find(s.as_str())).min() {
+            full_text.truncate(cut);
+        }
+    } else {
+        let held = std::mem::take(&mut *stop_hold.borrow_mut());
+        if !held.is_empty() {
+            let _ = reply_tx.send(ProxyStreamEvent::Delta {
+                thinking: String::new(),
+                text: held,
+            });
+        }
+    }
     let finish_reason = if !dec.native_tool_calls.is_empty() {
         "tool_calls"
+    } else if stopped.get() {
+        "stop"
     } else if tok != eos && n >= max_gen {
         "length"
     } else {
         "stop"
     };
+    // one line per request (INK_SERVE_QUIET=1: none): where the prompt came from and what the answer cost
+    if std::env::var("INK_SERVE_QUIET").is_err() {
+        let gen_s = (t_req.elapsed().as_secs_f64() - prompt_ms / 1e3).max(1e-9);
+        eprintln!(
+            "[serve] #{req_id} prompt {prompt_tokens} tok: kept {cached_tokens}, read {prefilled_tokens}, mounted {ikv_tokens_saved} ({ikv_hits} cartridges) in {prompt_ms:.0} ms | answer {n} tok at {:.1} tok/s ({finish_reason}) | {} kept contexts",
+            n as f64 / gen_s,
+            warm.entries.len()
+        );
+    }
     let _ = reply_tx.send(ProxyStreamEvent::Done {
         thinking: dec.full_thinking.trim().to_string(),
-        text: dec.full_text.trim().to_string(),
-        native_tool_calls: dec.native_tool_calls,
+        text: full_text.trim().to_string(),
+        native_tool_calls: dec
+            .native_tool_calls
+            .iter()
+            .map(|(hint, payload)| client_tool_call(hint, payload))
+            .collect(),
         finish_reason: finish_reason.to_string(),
         usage: CompletionUsage {
             prompt_tokens,
@@ -2003,6 +2735,7 @@ fn execute_proxy_request(
             ikv_hits,
             ikv_tokens_saved,
             prefilled_tokens,
+            cached_tokens,
         },
     });
 }
@@ -2033,6 +2766,22 @@ fn handle_http_connection(
             return;
         }
     };
+
+    // INK_SERVE_DUMP=dir: every request body as a file there (to see what a harness sends)
+    if let Ok(dir) = std::env::var("INK_SERVE_DUMP") {
+        if req.method == "POST" {
+            static DUMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = DUMP_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            let name = req.path.trim_matches('/').replace('/', "_");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(format!("{dir}/{n:04}-{name}.json"), &req.body);
+        }
+    }
+
+    // Ollama's API and Anthropic's Messages API (src/harness/proxy/compat.rs)
+    if compat::handle(&req, &mut stream, &shared, &job_tx, &req_urgent, default_effort) {
+        return;
+    }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("OPTIONS", _) => {
@@ -2115,6 +2864,7 @@ fn handle_http_connection(
             };
 
             let stream_mode = chat_req.stream;
+            let include_usage = chat_req.include_usage;
             let model_resp = chat_req.model.clone();
             let seq = shared.req_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let created = now_unix_secs();
@@ -2126,6 +2876,7 @@ fn handle_http_connection(
                 .send(ProxyJob {
                     req: chat_req,
                     reply_tx,
+                    count_only: false,
                 })
                 .is_err()
             {
@@ -2147,6 +2898,7 @@ fn handle_http_connection(
                         ProxyStreamEvent::PromptReady {
                             ikv_hits,
                             ikv_tokens_saved,
+                            ..
                         } => {
                             if write_sse_headers(&mut stream, ikv_hits, ikv_tokens_saved).is_err() {
                                 return;
@@ -2203,6 +2955,7 @@ fn handle_http_connection(
                             }
                         }
                         ProxyStreamEvent::Done {
+                            native_tool_calls,
                             finish_reason,
                             usage,
                             ..
@@ -2214,6 +2967,15 @@ fn handle_http_connection(
                                     usage.ikv_tokens_saved,
                                 );
                             }
+                            if !native_tool_calls.is_empty() {
+                                let tc_chunk = format_sse_tool_calls_chunk_json(
+                                    &cmpl_id,
+                                    created,
+                                    &model_resp,
+                                    &native_tool_calls,
+                                );
+                                let _ = stream.write_all(format!("data: {tc_chunk}\n\n").as_bytes());
+                            }
                             let fin_chunk = format_sse_chunk_json(
                                 &cmpl_id,
                                 created,
@@ -2224,8 +2986,16 @@ fn handle_http_connection(
                                 Some(&finish_reason),
                                 Some(&usage),
                             );
+                            let usage_chunk = if include_usage {
+                                format!(
+                                    "data: {}\n\n",
+                                    format_sse_usage_chunk_json(&cmpl_id, created, &model_resp, &usage)
+                                )
+                            } else {
+                                String::new()
+                            };
                             let _ = stream.write_all(
-                                format!("data: {fin_chunk}\n\ndata: [DONE]\n\n").as_bytes(),
+                                format!("data: {fin_chunk}\n\n{usage_chunk}data: [DONE]\n\n").as_bytes(),
                             );
                             let _ = stream.flush();
                             return;
@@ -2413,6 +3183,13 @@ pub fn run_serve(opts: ServeOpts) {
         .name("inkling-proxy-gpu".to_string())
         .spawn(move || {
             let eng_ctx = resolve_engine_ctx(worker_cfg.ctx, worker_cfg.sparse);
+            if worker_cfg.sparse {
+                // a GPU with memory of its own: the engine keeps what the pool needs free of experts
+                crate::harness::worker::set_sparse_reserve(
+                    crate::harness::worker::resolve_sparse_ctx(worker_cfg.ctx, worker_cfg.ctx_set, worker_cfg.sparse),
+                    worker_cfg.pool_bits,
+                );
+            }
             let eng = Engine::load(&worker_cfg.model, eng_ctx);
             eng.set_loopcd(worker_cfg.loopcd);
             let tk = Tokenizer::load(&eng.g);
@@ -2425,7 +3202,8 @@ pub fn run_serve(opts: ServeOpts) {
             );
 
             let (mut sparse, max_ctx, mut backend_label) = if worker_cfg.sparse {
-                match init_sparse_backend(&eng, &worker_cfg) {
+                // (one session slot per kept conversation, and one for the session that generates)
+                match init_sparse_backend_slots(&eng, &worker_cfg, WarmSet::max_entries(true) + 1) {
                     Ok((sb, ctx, lbl)) => (Some(sb), ctx, lbl),
                     Err(e) => {
                         eprintln!("[serve] Kv256k-Sparse init failed ({e}); using Dense FP16");
@@ -2485,6 +3263,7 @@ pub fn run_serve(opts: ServeOpts) {
                 ikv_hits_total: AtomicU64::new(0),
                 ikv_tokens_saved: AtomicU64::new(0),
                 req_seq: AtomicU64::new(0),
+                model_bytes: std::fs::metadata(&worker_cfg.model).map(|m| m.len()).unwrap_or(0),
             });
             if let Ok(mut slot) = shared_slot_actor.lock() {
                 *slot = Some(Arc::clone(&shared));
@@ -2492,17 +3271,33 @@ pub fn run_serve(opts: ServeOpts) {
             let _ = ready_tx.send((max_ctx, backend_label));
 
             let mut pending_job: Option<ProxyJob> = None;
+            // the context the last request left for the next one (see WarmPrompt)
+            let mut warm = WarmSet::new();
             loop {
                 // Priority 1: Drain incoming OpenAI requests sequentially!
                 let mut handled = false;
                 while let Some(job) = pending_job.take().or_else(|| job_rx.try_recv().ok()) {
                     handled = true;
+                    if job.count_only {
+                        let _ = job.reply_tx.send(ProxyStreamEvent::Done {
+                            thinking: String::new(),
+                            text: String::new(),
+                            native_tool_calls: Vec::new(),
+                            finish_reason: "stop".to_string(),
+                            usage: CompletionUsage {
+                                prompt_tokens: count_prompt_tokens(&tk, &job.req),
+                                ..Default::default()
+                            },
+                        });
+                        continue;
+                    }
                     execute_proxy_request(
                         &eng,
                         &tk,
                         sparse.as_mut(),
                         spec_rt.as_mut(),
                         &shared,
+                        &mut warm,
                         job.req,
                         &job.reply_tx,
                     );
@@ -2580,6 +3375,10 @@ pub fn run_serve(opts: ServeOpts) {
                     continue;
                 }
 
+                if sparse.is_none() {
+                    // the dense engine holds the conversation, and packing writes over it
+                    warm.entries.clear();
+                }
                 let ikv_filename = format!("{content_hash:016x}.ikv");
                 let out_path = shadow_dir.join(&ikv_filename);
                 let out_path_str = out_path.to_string_lossy().to_string();
@@ -2653,7 +3452,7 @@ pub fn run_serve(opts: ServeOpts) {
         "[serve] OpenAI API ready on http://{bind_addr}/v1 | model={MODEL_ID} | backend={backend_label} | ctx={max_ctx}"
     );
     eprintln!(
-        "[serve] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions"
+        "[serve] endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (OpenAI) | POST /v1/messages (Anthropic) | POST /api/chat, /api/generate, GET /api/tags (Ollama)"
     );
 
     for stream_res in listener.incoming() {
@@ -2719,7 +3518,8 @@ mod tests {
         assert!((req.temperature.unwrap() - 0.4).abs() < 1e-6);
         assert!((req.top_p.unwrap() - 0.9).abs() < 1e-6);
         assert!(req.stream);
-        assert!((req.effort - 0.5).abs() < 1e-6);
+        // "medium" is 0.7 in the model's chat template
+        assert!((req.effort - 0.7).abs() < 1e-6);
         let tdecl = req.tools_declare_json.as_deref().expect("tools converted");
         let parsed_tools = parse_json(tdecl).expect("valid converted tool_declare JSON");
         match parsed_tools {
@@ -2889,6 +3689,7 @@ mod tests {
             ikv_hits: 2,
             ikv_tokens_saved: 12_000,
             prefilled_tokens: 500,
+            cached_tokens: 0,
         };
         let resp_str = format_chat_completion_json(
             "chatcmpl-1",

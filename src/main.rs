@@ -1,5 +1,7 @@
 mod harness;
 mod ikv;
+mod pack_list;
+mod read_sparse;
 mod task_bench;
 
 use inkling::engine::Engine;
@@ -14,6 +16,7 @@ const DEFAULT_SERVE_PORT: u16 = 8080;
 const USAGE: &str = "inkling-ikv - pre-compiled .ikv KV-cache cartridges, coding-agent TUI & OpenAI API server for Inkling 2 Mini
 
 usage:
+  inkling-ikv pack-list -i <newline-separated-relative-paths> --dir <workspace> --shadow <cache> [--kv-bits 3|4|16]
   inkling-ikv tui [--fast|--slow] [--dir PATH] [--shadow PATH] [--sparse|--dense] [--effort 0.1] [--temp 1.0] [--notools] [--no-ikv] [--no-slice-ikv] [--sandbox|--no-sandbox] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
   inkling-ikv harness [same options as tui]
   inkling-ikv serve [--fast|--slow] [--port 8080] [--host 127.0.0.1] [--dir PATH] [--shadow PATH] [--sparse|--dense] [--effort 0.1] [--no-ikv] [--no-shadow] [-c 262144] [-m MODEL]
@@ -21,6 +24,7 @@ usage:
   inkling-ikv download [--slow]
   inkling-ikv pack -i <file_or_dir> -o <out.ikv> [--kv-bits 4|3|16|43|42|32] [-m MODEL] [-c CTX]
   inkling-ikv read --ikv <a.ikv,b.ikv,...> -p <question> [--system TEXT] [--seam 0] [-n 512] [--temp 0] [-m MODEL] [-c CTX]
+  inkling-ikv read --sparse --ikv <a.ikv,...> -p <question> [-c 262144] [--top-k 0] [--pool-bits 3|4] [-n 512]   (Kv256k-Sparse pool, greedy)
   inkling-ikv inspect <file.ikv> [more.ikv...]
   inkling-ikv check [-n 32] [-m MODEL] [-c 8192]
   inkling-ikv task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
@@ -136,6 +140,7 @@ struct Opts {
     no_shadow: bool,
     plain: bool,
     sparse: bool,
+    sparse_read: bool,
     fast: bool,
     spec_explicit: bool,
     dspark_path: Option<String>,
@@ -246,6 +251,7 @@ fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<(String, Opts),
         no_shadow: false,
         plain: false,
         sparse: true,
+        sparse_read: false,
         fast: true,
         spec_explicit: false,
         dspark_path: None,
@@ -375,7 +381,10 @@ fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<(String, Opts),
             "--strict-edits-only" => o.strict_edits_only = true,
             "--no-shadow" => o.no_shadow = true,
             "--plain" => o.plain = true,
-            "--sparse" => o.sparse = true,
+            "--sparse" => {
+                o.sparse = true;
+                o.sparse_read = true;
+            }
             "--dense" => o.sparse = false,
             "--fast" => o.fast = true,
             "--slow" | "--no-fast" => o.fast = false,
@@ -479,6 +488,12 @@ fn parse() -> (String, Opts) {
 fn main() {
     let (cmd, mut o) = parse();
     match cmd.as_str() {
+        "pack-list" => {
+            if let Err(e) = pack_list::run(&o) {
+                eprintln!("[pack-list] {e}");
+                std::process::exit(1);
+            }
+        }
         "download" | "setup" => {
             let model_path = ensure_model_for_run(&o);
             println!("base model: {model_path}");
@@ -524,11 +539,24 @@ fn main() {
                 eprintln!("error: read requires -p <question> (or -f <file>)\n\n{USAGE}");
                 std::process::exit(2);
             }
+            let max_new = if o.n_set { o.n } else { 512 };
             let model_path = ensure_model_for_run(&o);
+            if o.sparse_read {
+                // the pool holds the context; the engine is the scratch space of a mount (one cartridge at a time)
+                let sparse_ctx = if o.ctx_set { o.ctx } else { 262144 };
+                harness::worker::set_sparse_reserve(sparse_ctx, o.pool_bits);
+                let eng = Engine::load(&model_path, harness::worker::resolve_engine_ctx(sparse_ctx, true));
+                eng.set_loopcd(o.loopcd.sanitized());
+                let tk = Tokenizer::load(&eng.g);
+                if let Err(e) = read_sparse::run_kv_read_sparse(&eng, &tk, &o.ikv_files, &o.system, &o.prompt, max_new, sparse_ctx, o.pool_bits, o.top_k) {
+                    eprintln!("[ikv-read-sparse] error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             let eng = Engine::load(&model_path, o.ctx);
             eng.set_loopcd(o.loopcd.sanitized());
             let tk = Tokenizer::load(&eng.g);
-            let max_new = if o.n_set { o.n } else { 512 };
             ikv::run_kv_read(
                 &eng,
                 &tk,
