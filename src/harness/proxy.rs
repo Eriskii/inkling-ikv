@@ -29,7 +29,7 @@ use inkling::dspark;
 use inkling::engine::{Engine, E, EXT};
 use inkling::sampler::Sampler;
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::MTLCommandBuffer;
+use inkling::metal::MTLCommandBuffer;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};

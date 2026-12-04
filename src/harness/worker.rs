@@ -23,7 +23,7 @@ use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::spec::{filtered_target_dist, next_u01, AcceptPolicy, DualSamDrafter, TopKLogits, TreeSpec};
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use inkling::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,6 +78,40 @@ pub fn resolve_engine_ctx(requested_ctx: usize, sparse: bool) -> usize {
         requested_ctx.clamp(8192, 262016)
     };
     (raw / 64).max(128) * 64
+}
+
+/// Full-attention pages the pool keeps on the GPU, of `n_pages` in all: all of them, at most 4200.
+/// INK_IKV_HOT_PAGES=N keeps fewer. That frees GPU memory for experts on a card where they would not all fit (a
+/// 12 GB card with a desktop on it and a pool of 131,072 tokens: 57 -> 96 tok/s), but it changes the answer: a
+/// selected page that is not on the GPU is attended through its summary, not loaded. And a mount is slower (258k
+/// tokens: 0.8 -> 3.9 s with 1024 pages).
+pub fn sparse_hot_pages(n_pages: usize) -> usize {
+    let cap = std::env::var("INK_IKV_HOT_PAGES").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(4200);
+    n_pages.min(cap)
+}
+
+/// Memory limit of the `Kv256kPool` of a sparse session with this context (`Kv256kConfig::max_mem_bytes`).
+pub fn sparse_pool_max_mem(sparse_ctx: usize, pool_bits: u32) -> usize {
+    let pt = resolve_sparse_page_toks(sparse_ctx);
+    let bits = if pool_bits == 3 { 3u32 } else { 4u32 };
+    let n_pages = sparse_ctx.div_ceil(pt) + 8;
+    let hot_pages = sparse_hot_pages(n_pages);
+    let est = hot_pages * Kv256kPool::full_comp_page_bytes(pt, bits) + n_pages * Kv256kPool::summary_page_bytes_for(true) + (512usize << 20);
+    est.clamp(1usize << 30, 6usize << 30)
+}
+
+/// Before `Engine::load` of a session whose context lives in a `Kv256kPool`: tell the engine what to keep free of
+/// experts on a GPU with memory of its own. The engine would set aside room for dense fp16 K/V at its whole context
+/// (4 GiB at 131,072 tokens) and nothing for the pool; such a session holds the pool and a short dense context (the
+/// system prompt, and the scratch space of a cartridge that is not mounted from its pages: `mount_scratch_limit`).
+/// INK_SPARSE_DENSE_CTX: that dense context in tokens (default 16384; 0: the engine's own accounting).
+pub fn set_sparse_reserve(sparse_ctx: usize, pool_bits: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dense = std::env::var("INK_SPARSE_DENSE_CTX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16384);
+    if dense == 0 || cfg!(target_os = "macos") { return; }
+    inkling::engine::DENSE_RESERVE_CTX.store(dense, Relaxed);
+    // (the pool's limit has 512 MiB for everything besides its pages and summaries; that part takes 256 MiB)
+    inkling::engine::EXTRA_RESERVE_BYTES.store(sparse_pool_max_mem(sparse_ctx, pool_bits).saturating_sub(192 << 20), Relaxed);
 }
 
 /// Resolve `Kv256kPool` context length: honor explicit `-c` when launched with `--sparse`,
@@ -1913,21 +1947,31 @@ pub(crate) fn init_sparse_backend<'a>(
     eng: &'a Engine,
     cfg: &WorkerConfig,
 ) -> Result<(SparseBackend<'a>, usize, String), String> {
+    init_sparse_backend_slots(eng, cfg, 1)
+}
+
+/// `slots`: how many sessions the pool can hold at once (the server keeps a checkpoint of the conversation
+/// beside the session that generates: 2).
+pub(crate) fn init_sparse_backend_slots<'a>(
+    eng: &'a Engine,
+    cfg: &WorkerConfig,
+    slots: usize,
+) -> Result<(SparseBackend<'a>, usize, String), String> {
     if !eng.hgemm {
-        return Err("Kv256k-Sparse requires M5 fp16 tensor path".to_string());
+        return Err("Kv256k-Sparse requires the validated fp16 tensor path".to_string());
     }
     let sparse_ctx = resolve_sparse_ctx(cfg.ctx, cfg.ctx_set, cfg.sparse);
     let pt = resolve_sparse_page_toks(sparse_ctx);
     let sparse_bits = if cfg.pool_bits == 3 { 3u32 } else { 4u32 };
     let top_k = resolve_sparse_top_k(cfg.top_k_pages, pt);
     let n_pages = sparse_ctx.div_ceil(pt) + 8;
-    let hot_pages = n_pages.min(4200);
+    let hot_pages = sparse_hot_pages(n_pages);
     let comp_pb = Kv256kPool::full_comp_page_bytes(pt, sparse_bits);
     let sum_pb = Kv256kPool::summary_page_bytes_for(true);
-    let est_bytes = hot_pages * comp_pb + n_pages * sum_pb + (512usize << 20);
-    let max_mem_bytes = est_bytes.clamp(1usize << 30, 6usize << 30);
+    let _ = (comp_pb, sum_pb);
+    let max_mem_bytes = sparse_pool_max_mem(sparse_ctx, cfg.pool_bits);
     let pool_cfg = Kv256kConfig {
-        max_active_batch: 1,
+        max_active_batch: slots.max(1),
         max_ctx: sparse_ctx,
         page_toks: pt,
         kv_bits: sparse_bits,
@@ -1976,6 +2020,7 @@ fn run_worker_thread(
     }
 
     let eng_ctx = resolve_engine_ctx(cfg.ctx, cfg.sparse);
+    if cfg.sparse { set_sparse_reserve(resolve_sparse_ctx(cfg.ctx, cfg.ctx_set, cfg.sparse), cfg.pool_bits); }
     let eng = Engine::load(&cfg.model, eng_ctx);
     eng.set_loopcd(cfg.loopcd);
     let tk = Tokenizer::load(&eng.g);
@@ -3408,7 +3453,7 @@ mod gpu_verify_tests {
                     rel_path,
                     h,
                     &out_p.to_string_lossy(),
-                    3,
+                    crate::ikv::KV_FMT_WHT_K3V2,
                     true,
                 )
                 .expect("pack fallback ikv");

@@ -28,7 +28,7 @@ use inkling::kv256k::{Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use inkling::metal::{MTLBuffer, MTLCommandBuffer};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
@@ -1097,6 +1097,22 @@ impl IkvHeader {
     }
 }
 
+/// Look up an atomically published workspace cartridge without loading KV or sketches.
+pub(crate) fn cached_header(path: &Path, hash: u64, name: &str) -> Option<(IkvHeader, u64)> {
+    let file = File::open(path).ok()?;
+    let bytes = file.metadata().ok()?.len();
+    let mut page = [0; IKV_ALIGN as usize];
+    file.read_exact_at(&mut page, 0).ok()?;
+    let header = IkvHeader::deserialize(&page).ok()?;
+    if header.content_hash != hash || header.source_name != name
+        || header.cs_tail_off.checked_add(header.cs_tail_len)? > bytes
+        || header.flags & IKV_FLAG_PREFIX_CONDITIONED == 0
+    {
+        return None;
+    }
+    Some((header, bytes))
+}
+
 /// Compact 144-byte per-`(page, full_slot, kv_head)` sketch record for O(1) RAM 256K mounting
 /// and instant top-K page retrieval + diffuse background centroid approximation.
 #[repr(C)]
@@ -1160,9 +1176,7 @@ impl MountedIkv {
     pub fn open(path: &str) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
         let file_bytes = file.metadata().map_err(|e| format!("stat {path}: {e}"))?.len();
-        unsafe {
-            libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
-        }
+        inkling::platform::set_nocache(file.as_raw_fd());
         let mut hdr_buf = vec![0u8; IKV_ALIGN as usize];
         if file_bytes < IKV_ALIGN {
             return Err(format!("{path}: file too small ({file_bytes} B)"));
@@ -1423,6 +1437,8 @@ impl MountedIkv {
             bytes_read += read_len as u64;
 
             let io_ref = &io_buf[..read_len];
+            // (INK_IKV_THREADS=N: decoder threads of the full-attention pages; default 8)
+            let n_threads = std::env::var("INK_IKV_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(N_THREADS);
 
             if is_delta {
                 let mut slot_offs = [0usize; IKV_N_FULL];
@@ -1437,7 +1453,7 @@ impl MountedIkv {
                 let next = AtomicUsize::new(0);
 
                 std::thread::scope(|sc| {
-                    for _ in 0..N_THREADS.min(n_tasks) {
+                    for _ in 0..n_threads.min(n_tasks) {
                         sc.spawn(|| {
                             let mut yk = [0.0f32; HD];
                             let mut yv = [0.0f32; HD];
@@ -1566,7 +1582,7 @@ impl MountedIkv {
                 let next = AtomicUsize::new(0);
 
                 std::thread::scope(|sc| {
-                    for _ in 0..N_THREADS.min(n_tasks) {
+                    for _ in 0..n_threads.min(n_tasks) {
                         sc.spawn(|| {
                             let mut yk = [0.0f32; HD];
                             let mut yv = [0.0f32; HD];
@@ -1719,6 +1735,31 @@ impl MountedIkv {
         let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
         let cap = eng.full_cap.get();
         let kv_buf = eng.kv_full.borrow();
+        if !eng.gpu.unified_memory() {
+            // A GPU with memory of its own (CUDA / ROCm): the K/V buffer is managed memory, and a CPU that writes into
+            // it moves it to the host page by page and back when a kernel reads it (27 of 33 s for 258k tokens on an
+            // RTX 4090). Decode into ordinary memory and copy each head to the device.
+            let len = t_end - t_start;
+            let head = len * HD;
+            let n_heads = IKV_N_FULL * NKV;
+            let mut tmp = vec![0u16; 2 * n_heads * head];
+            let base = tmp.as_mut_ptr() as usize;
+            let k_heads: Vec<usize> = (0..n_heads).map(|h| base + h * head * 2).collect();
+            let v_heads: Vec<usize> = (0..n_heads).map(|h| base + (n_heads + h) * head * 2).collect();
+            let res = self.decode_full_range_to_heads(t_start, t_end, 0, &k_heads, &v_heads)?;
+            let bytes = unsafe { std::slice::from_raw_parts(tmp.as_ptr() as *const u8, tmp.len() * 2) };
+            let mut h = 0usize;
+            for &s in &full_slots {
+                let (kb, vb, _) = eng.kv_slot(s);
+                for g in 0..NKV {
+                    let (ko, vo) = (kb as usize + g * cap * HD + dst_pos0 * HD, vb as usize + g * cap * HD + dst_pos0 * HD);
+                    eng.gpu.write(&kv_buf, ko * 2, &bytes[h * head * 2..(h + 1) * head * 2]);
+                    eng.gpu.write(&kv_buf, vo * 2, &bytes[(n_heads + h) * head * 2..(n_heads + h + 1) * head * 2]);
+                    h += 1;
+                }
+            }
+            return Ok(res);
+        }
         let dst_addr = kv_buf.contents().as_ptr() as usize;
         let mut k_heads = Vec::with_capacity(IKV_N_FULL * NKV);
         let mut v_heads = Vec::with_capacity(IKV_N_FULL * NKV);
@@ -1801,7 +1842,13 @@ impl MountedIkv {
             .collect();
         let cap = eng.swa_cap.get();
         let kv_buf = eng.kv_swa.borrow();
-        let dst_addr = kv_buf.contents().as_ptr() as usize;
+        // A GPU with memory of its own (CUDA / ROCm): the ring is managed memory, and a CPU that writes into it moves
+        // its pages to the host and back (see `mount_full_slice_into_engine`). Decode into ordinary memory, one run of
+        // `n_dec` tokens per (slot, group, K / V), and copy the runs to their places in the ring afterwards.
+        let direct = eng.gpu.unified_memory();
+        let n_dec = t_end - t_start;
+        let mut tmp: Vec<u16> = if direct { Vec::new() } else { vec![0u16; IKV_N_SWA * NKV * 2 * n_dec * HD] };
+        let dst_addr = if direct { kv_buf.contents().as_ptr() as usize } else { tmp.as_mut_ptr() as usize };
         let lut = h2f_lut();
 
         let dc_bytes = if kv_fmt == KV_FMT_FP16 {
@@ -1837,15 +1884,15 @@ impl MountedIkv {
                         let (kb, vb) = bases_ref[si];
                         for g in 0..NKV {
                             let dst_k_head =
-                                unsafe { (dst_addr as *mut u16).add(kb + g * cap * HD) };
+                                unsafe { (dst_addr as *mut u16).add(if direct { kb + g * cap * HD } else { (si * NKV + g) * 2 * n_dec * HD }) };
                             let dst_v_head =
-                                unsafe { (dst_addr as *mut u16).add(vb + g * cap * HD) };
+                                unsafe { (dst_addr as *mut u16).add(if direct { vb + g * cap * HD } else { ((si * NKV + g) * 2 + 1) * n_dec * HD }) };
                             let h_off = dc_bytes + (si * NKV + g) * head_stride;
                             let src_head = &raw_ref[h_off..h_off + head_stride];
 
                             if kv_fmt == KV_FMT_FP16 {
                                 for t in t_start..t_end {
-                                    let ring_i = (dst_pos0 + (tail_base + t) - slice_t_start) % cap;
+                                    let ring_i = if direct { (dst_pos0 + (tail_base + t) - slice_t_start) % cap } else { t - t_start };
                                     let p_off = t * 512;
                                     unsafe {
                                         std::ptr::copy_nonoverlapping(
@@ -1872,7 +1919,7 @@ impl MountedIkv {
                                 let signs_k = rademacher_signs(true, si, 0, g);
                                 let signs_v = rademacher_signs(true, si, 1, g);
                                 for t in t_start..t_end {
-                                    let ring_i = (dst_pos0 + (tail_base + t) - slice_t_start) % cap;
+                                    let ring_i = if direct { (dst_pos0 + (tail_base + t) - slice_t_start) % cap } else { t - t_start };
                                     if kv_fmt == KV_FMT_WHT_KV4 || !tiered {
                                         let p_off = t * 132;
                                         unpack_rot_lm4(&src_head[p_off..p_off + 66], lut, &mut yk);
@@ -1923,6 +1970,22 @@ impl MountedIkv {
                 });
             }
         });
+        if !direct {
+            let bytes = unsafe { std::slice::from_raw_parts(tmp.as_ptr() as *const u8, tmp.len() * 2) };
+            let first = (dst_pos0 + (tail_base + t_start) - slice_t_start) % cap;
+            let run1 = n_dec.min(cap - first);
+            for si in 0..IKV_N_SWA {
+                let (kb, vb) = bases[si];
+                for g in 0..NKV {
+                    for (kv, base) in [(0usize, kb), (1usize, vb)] {
+                        let src = ((si * NKV + g) * 2 + kv) * n_dec * HD * 2;
+                        let dst = (base + g * cap * HD) * 2;
+                        eng.gpu.write(&kv_buf, dst + first * HD * 2, &bytes[src..src + run1 * HD * 2]);
+                        if run1 < n_dec { eng.gpu.write(&kv_buf, dst, &bytes[src + run1 * HD * 2..src + n_dec * HD * 2]); }
+                    }
+                }
+            }
+        }
         drop(kv_buf);
         Ok(swa_total_bytes as u64)
     }
@@ -1954,6 +2017,17 @@ impl MountedIkv {
         self.file
             .read_exact_at(&mut raw, self.header.cs_tail_off)
             .map_err(|e| format!("pread cs_tail {}: {e}", self.path))?;
+        if !eng.gpu.unified_memory() {
+            // (CUDA / ROCm: through the driver, not through a host pointer into the managed buffer)
+            if is_fp32 {
+                eng.gpu.write(&eng.cs, 0, &raw);
+            } else {
+                let lut = h2f_lut();
+                let v: Vec<f32> = (0..cs_elems).map(|i| lut[u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]) as usize]).collect();
+                eng.gpu.write(&eng.cs, 0, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, cs_elems * 4) });
+            }
+            return Ok(need_bytes as u64);
+        }
         let dst = eng.cs.contents().as_ptr() as *mut f32;
         if is_fp32 {
             unsafe {
@@ -2207,6 +2281,9 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
 ) -> Result<PackOutcome, String> {
     if should_preempt.load(Ordering::Acquire) {
         return Ok(PackOutcome::Preempted);
+    }
+    if kv_format > KV_FMT_WHT_K3V2 {
+        return Err(format!("unsupported .ikv kv_format {kv_format}"));
     }
     if eng.kv8 || eng.tier_on() {
         return Err("kv-pack requires exact FP16 in-memory KV cache (disable --kv8 and --kv-disk)".into());
@@ -2555,9 +2632,7 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
         .truncate(true)
         .open(&tmp_path)
         .map_err(|e| format!("create temp {tmp_path}: {e}"))?;
-    unsafe {
-        libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
-    }
+    inkling::platform::set_nocache(file.as_raw_fd());
 
     let write_res: Result<u64, String> = (|| {
         let mut w = BufWriter::with_capacity(4 << 20, file);
@@ -3767,9 +3842,7 @@ pub fn splice_ikv_file(
         .truncate(true)
         .open(&tmp_path)
         .map_err(|e| format!("create temp {tmp_path}: {e}"))?;
-    unsafe {
-        libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
-    }
+    inkling::platform::set_nocache(file.as_raw_fd());
 
     let write_res: Result<u64, String> = (|| {
         let mut w = BufWriter::with_capacity(4 << 20, file);
@@ -4896,6 +4969,117 @@ pub(crate) fn stitch_mounted_ikvs(
     })
 }
 
+// =============================================================================
+// Cartridge pages straight to the pool (CUDA / ROCm)
+// =============================================================================
+
+/// A read-only mapping of a byte range of a cartridge file: its pages go from the page cache to the GPU without a
+/// copy on the host. `Vec`: the range was read instead (the mapping failed).
+enum RawPages { Map { base: *mut libc::c_void, map_len: usize, off: usize, len: usize }, Vec(Vec<u8>) }
+impl RawPages {
+    fn read(file: &File, off: u64, len: usize, path: &str) -> Result<RawPages, String> {
+        use std::os::unix::io::AsRawFd;
+        let pg = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let a = off & !(pg - 1);
+        let d = (off - a) as usize;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len + d, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), a as libc::off_t) };
+        if p != libc::MAP_FAILED { return Ok(RawPages::Map { base: p, map_len: len + d, off: d, len }); }
+        let mut v = vec![0u8; len];
+        file.read_exact_at(&mut v, off).map_err(|e| format!("pread full_pages {path}: {e}"))?;
+        Ok(RawPages::Vec(v))
+    }
+    fn bytes(&self) -> &[u8] {
+        match self {
+            RawPages::Map { base, off, len, .. } => unsafe { std::slice::from_raw_parts((*base as *const u8).add(*off), *len) },
+            RawPages::Vec(v) => v,
+        }
+    }
+}
+impl Drop for RawPages {
+    fn drop(&mut self) { if let RawPages::Map { base, map_len, .. } = self { unsafe { libc::munmap(*base, *map_len); } } }
+}
+
+/// Tokens of a cartridge that go through the engine's K/V buffer in one piece when the pool does not read its pages
+/// from the file: what the engine set memory aside for (`inkling::engine::DENSE_RESERVE_CTX`), at most its context.
+/// A longer cartridge is stitched in slices of that length.
+pub(crate) fn mount_scratch_limit(eng: &Engine) -> usize {
+    inkling::engine::dense_reserve_ctx(eng.max_ctx).max(4 * EXT).min(eng.max_ctx)
+}
+
+/// true: the pool takes the full-attention pages of this cartridge as they are in the file
+/// (`Kv256kPool::append_ikv4_kv`: a GPU with memory of its own, codec WHT-KV4). Then the CPU does not decode them to
+/// fp16 and the engine's K/V buffer is not their scratch space. INK_IKV_GPU_DECODE=0 keeps the CPU decoder.
+pub(crate) fn ikv_direct_mount(pool: &Kv256kPool, cart: &MountedIkv) -> bool {
+    cart.header.kv_format == KV_FMT_WHT_KV4 && pool.ikv4_ok() && std::env::var("INK_IKV_GPU_DECODE").map_or(true, |v| v != "0")
+}
+
+/// The tables of the WHT-KV4 codec for the pool's kernels, once per pool: the signs of the full-attention pages and of
+/// the sliding-window tail, and the values a code stands for.
+fn ikv4_tables(pool: &mut Kv256kPool) -> Result<(), String> {
+    if pool.ikv4_has_tables() { return Ok(()); }
+    let n = IKV_N_FULL * NKV * HD;
+    let (mut sk, mut sv) = (vec![0.0f32; n], vec![0.0f32; n]);
+    for fi in 0..IKV_N_FULL {
+        for g in 0..NKV {
+            let h = (fi * NKV + g) * HD;
+            sk[h..h + HD].copy_from_slice(&rademacher_signs(false, fi, 0, g));
+            sv[h..h + HD].copy_from_slice(&rademacher_signs(false, fi, 1, g));
+        }
+    }
+    let ns = IKV_N_SWA * NKV * HD;
+    let mut sw = vec![0.0f32; 2 * ns];
+    for si in 0..IKV_N_SWA {
+        for g in 0..NKV {
+            let h = (si * NKV + g) * HD;
+            sw[h..h + HD].copy_from_slice(&rademacher_signs(true, si, 0, g));
+            sw[ns + h..ns + h + HD].copy_from_slice(&rademacher_signs(true, si, 1, g));
+        }
+    }
+    let lut = h2f_lut();
+    let mut vals = vec![0.0f32; 65536 * 16];
+    for h in 0..65536usize {
+        let rms = lut[h];
+        if rms != 0.0 { for i in 0..16 { vals[h * 16 + i] = LM4_VAL[i] * rms; } }
+    }
+    pool.ikv4_set_tables(&sk, &sv, &vals, &sw)
+}
+
+/// The sliding-window tail of a WHT-KV4 cartridge into the engine's ring, decoded on the device
+/// (`Kv256kPool::ikv4_swa_to_engine`). The arguments are those of `MountedIkv::mount_swa_slice_into_engine`.
+/// None: not possible for this cartridge or backend (the caller uses the CPU decoder).
+fn mount_swa_slice_gpu(cart: &MountedIkv, pool: &mut Kv256kPool, dst_pos0: usize, slice_t_start: usize, loc_start: usize, loc_end: usize) -> Result<Option<u64>, String> {
+    let n_toks = cart.n_tokens();
+    let swa_len = cart.swa_tail_len();
+    let swa_total_bytes = cart.header.swa_tail_len_bytes as usize;
+    if cart.header.kv_format != KV_FMT_WHT_KV4 || swa_len == 0 || swa_total_bytes == 0 || loc_start >= loc_end { return Ok(None); }
+    let tail_base = n_toks.saturating_sub(swa_len);
+    let eff_start = loc_start.max(tail_base).max(slice_t_start);
+    let eff_end = loc_end.min(n_toks);
+    if eff_start >= eff_end { return Ok(None); }
+    let (t_start, t_end) = (eff_start - tail_base, eff_end - tail_base);
+    let dc_bytes = IKV_N_SWA * NKV * HD * 2;
+    let head_stride = swa_len * 132;
+    if dc_bytes + IKV_N_SWA * NKV * head_stride > swa_total_bytes { return Ok(None); }
+    ikv4_tables(pool)?;
+    let raw = RawPages::read(&cart.file, cart.header.swa_tail_off, swa_total_bytes, &cart.path)?;
+    let ring0 = dst_pos0 + (tail_base + t_start) - slice_t_start;
+    Ok(pool.ikv4_swa_to_engine(raw.bytes(), dc_bytes, head_stride, t_start, t_end - t_start, ring0).then_some(swa_total_bytes as u64))
+}
+
+/// Append local tokens `[t_start, t_end)` of a WHT-KV4 cartridge to the pool from the pages of the file. Returns
+/// the bytes of the pages. The values a code stands for are a table here: [scale bits][code] = level x scale, as
+/// `unpack_rot_lm4` computes them (a scale of 0 gives zeros).
+#[allow(clippy::too_many_arguments)]
+fn append_ikv4_pages(pool: &mut Kv256kPool, sess: &mut Kv256kSession, cart: &MountedIkv, t_start: usize, t_end: usize,
+                     swa_first: usize, swa_nkeys: usize, load_cs: bool) -> Result<u64, String> {
+    ikv4_tables(pool)?;
+    let page_b = cart.full_page_bytes();
+    let (p_lo, p_hi) = (t_start / IKV_PAGE_TOKS, t_end.div_ceil(IKV_PAGE_TOKS));
+    let raw = RawPages::read(&cart.file, cart.header.full_pages_off + (p_lo * page_b) as u64, (p_hi - p_lo) * page_b, &cart.path)?;
+    pool.append_ikv4_kv(sess, raw.bytes(), page_b, t_start - p_lo * IKV_PAGE_TOKS, &cart.dc_mean, t_end - t_start, swa_first, swa_nkeys, load_cs)?;
+    Ok(((p_hi - p_lo) * page_b) as u64)
+}
+
 /// Mount a single `.ikv` cartridge directly into a live `Kv256kPool` session at `sess.pos`
 /// (supports arbitrary non-page-aligned `sess.pos` from `0` up to `256K+`!).
 /// Uses `eng` ONLY as transient single-file scratch and shrinks `eng`'s dense KV right after!
@@ -4917,20 +5101,30 @@ pub(crate) fn stitch_ikv_into_kv256k(
             cart.header.source_name, pool.cfg.max_ctx, start_pos
         ));
     }
-    if f_len > eng.max_ctx {
-        return Err(format!(
-            "cartridge {} ({f_len} tok) exceeds transient unpack capacity ({} tok)",
-            cart.header.source_name, eng.max_ctx
-        ));
+    let direct = ikv_direct_mount(pool, cart);
+    if !direct && f_len > mount_scratch_limit(eng) {
+        // longer than the scratch space: in slices (the last one brings the sliding-window tail and the conv state)
+        let st = stitch_ikv_slice_kv256k(eng, pool, sess, cart, 0, f_len, true)?;
+        return Ok(StitchTiming { mounted_tokens: f_len, mount_decode_ms: st.stitch_ms, seam_ms: 0.0, disk_bytes_read: st.disk_bytes_read, swa_files_skipped: 0, end_pos: st.end_pos });
     }
 
     let t0 = Instant::now();
     // Ensure `eng.swa_cap == EXT (1024)` and `eng.full_cap >= f_len` for exact ring/linear unpack
-    eng.reserve(f_len.max(EXT).min(eng.max_ctx), false);
+    // (`direct`: the full-attention K/V does not pass through the engine's buffer)
+    eng.reserve(if direct { EXT.min(eng.max_ctx) } else { f_len.max(EXT).min(eng.max_ctx) }, false);
 
+    // INK_IKV_MOUNT_TIMES=1: the time of each part of the mount
+    let times = std::env::var("INK_IKV_MOUNT_TIMES").is_ok();
+    let mut tp = Instant::now();
+    let mut lap = |name: &str| {
+        if times { eprintln!("[ikv-mount] {name}: {:.1} ms", tp.elapsed().as_secs_f64() * 1e3); }
+        tp = Instant::now();
+    };
+    lap("reserve");
     let mut disk_bytes_read = 0u64;
     // 1. Unpack Full KV into transient `eng.kv_full[0..f_len)`
-    disk_bytes_read += cart.mount_full_into_engine(eng, 0, 0)?;
+    if !direct { disk_bytes_read += cart.mount_full_into_engine(eng, 0, 0)?; }
+    lap("full-attention K/V to the engine (CPU decoder)");
 
     // 2. Unpack SWA tail for global range `[swa_first .. end_pos)` into `eng.kv_swa` at `p % EXT`
     let swa_win_start = end_pos.saturating_sub(EXT);
@@ -4938,18 +5132,27 @@ pub(crate) fn stitch_ikv_into_kv256k(
     let swa_nkeys = end_pos - swa_first;
     let swa_loc_start = swa_first - start_pos;
     if swa_nkeys > 0 {
-        disk_bytes_read += cart.mount_swa_range_into_engine(eng, start_pos, swa_loc_start, f_len)?;
+        let on_gpu = if direct { mount_swa_slice_gpu(cart, pool, start_pos, 0, swa_loc_start, f_len)? } else { None };
+        disk_bytes_read += match on_gpu { Some(b) => b, None => cart.mount_swa_range_into_engine(eng, start_pos, swa_loc_start, f_len)? };
     }
+    lap("sliding-window tail to the engine");
 
     // 3. Unpack CS tail into `eng.cs`
     disk_bytes_read += cart.mount_cs_into_engine(eng)?;
+    lap("conv state to the engine");
 
     // 4. Compress & append straight into `Kv256kPool` (with shared `pool.k_dc_mean`, `WHT-2bit-sketch`,
     //    Tiered-SWA graduation, and FP16 CS rotation!)
-    pool.append_fp16_kv_from_engine(sess, 0, f_len, swa_first, swa_nkeys, true)?;
+    if direct {
+        disk_bytes_read += append_ikv4_pages(pool, sess, cart, 0, f_len, swa_first, swa_nkeys, true)?;
+    } else {
+        pool.append_fp16_kv_from_engine(sess, 0, f_len, swa_first, swa_nkeys, true)?;
+    }
+    lap("append to the pool");
 
     // 5. Immediately release transient dense FP16 scratch!
     eng.shrink_kv();
+    lap("shrink");
 
     Ok(StitchTiming {
         mounted_tokens: f_len,
@@ -5244,19 +5447,24 @@ pub fn stitch_ikv_slice_kv256k(
             cart.header.source_name, pool.cfg.max_ctx
         ));
     }
-    if len > eng.max_ctx {
-        return Err(format!(
-            "slice {} ({len} tok) exceeds transient unpack capacity ({} tok)",
-            cart.header.source_name, eng.max_ctx
-        ));
+    let direct = ikv_direct_mount(pool, cart);
+    let lim = mount_scratch_limit(eng);
+    if !direct && len > lim {
+        // two parts: the first without a tail, the rest (at least EXT tokens when it brings the tail) after it
+        let mid = (t_start + lim).min(if load_eof_swa_and_cs { t_end - EXT } else { t_end - 1 });
+        let a = stitch_ikv_slice_kv256k(eng, pool, sess, cart, t_start, mid, false)?;
+        let b = stitch_ikv_slice_kv256k(eng, pool, sess, cart, mid, t_end, load_eof_swa_and_cs)?;
+        return Ok(SliceStitchStats { stitched_tokens: len, pages_read: a.pages_read + b.pages_read, disk_bytes_read: a.disk_bytes_read + b.disk_bytes_read,
+                                     loaded_eof_swa_and_cs: load_eof_swa_and_cs, stitch_ms: a.stitch_ms + b.stitch_ms, end_pos: b.end_pos });
     }
 
     let t0 = Instant::now();
-    eng.reserve(len.max(EXT).min(eng.max_ctx), false);
+    eng.reserve(if direct { EXT.min(eng.max_ctx) } else { len.max(EXT).min(eng.max_ctx) }, false);
 
     // 1. Unpack ONLY overlapping pages of `[t_start..t_end)` into transient `eng.kv_full[0..len)`
+    // (`direct`: the pool reads the pages of the file itself, see `append_ikv4_pages`)
     let (pages_read, mut disk_bytes_read) =
-        cart.mount_full_slice_into_engine(eng, 0, t_start, t_end)?;
+        if direct { (t_end.div_ceil(IKV_PAGE_TOKS) - t_start / IKV_PAGE_TOKS, 0) } else { cart.mount_full_slice_into_engine(eng, 0, t_start, t_end)? };
 
     // 2. Append into `Kv256kPool` (handling arbitrary `start_pos % pt` & summarizing completed pages)
     if load_eof_swa_and_cs {
@@ -5265,13 +5473,21 @@ pub fn stitch_ikv_slice_kv256k(
         let swa_nkeys = end_pos - swa_first;
         let swa_loc_start = t_start + (swa_first - start_pos);
         if swa_nkeys > 0 {
-            disk_bytes_read +=
-                cart.mount_swa_slice_into_engine(eng, start_pos, t_start, swa_loc_start, t_end)?;
+            let on_gpu = if direct { mount_swa_slice_gpu(cart, pool, start_pos, t_start, swa_loc_start, t_end)? } else { None };
+            disk_bytes_read += match on_gpu { Some(b) => b, None => cart.mount_swa_slice_into_engine(eng, start_pos, t_start, swa_loc_start, t_end)? };
         }
         disk_bytes_read += cart.mount_cs_into_engine(eng)?;
-        pool.append_fp16_kv_from_engine(sess, 0, len, swa_first, swa_nkeys, true)?;
+        if direct {
+            disk_bytes_read += append_ikv4_pages(pool, sess, cart, t_start, t_end, swa_first, swa_nkeys, true)?;
+        } else {
+            pool.append_fp16_kv_from_engine(sess, 0, len, swa_first, swa_nkeys, true)?;
+        }
     } else {
-        pool.append_fp16_kv_from_engine(sess, 0, len, 0, 0, false)?;
+        if direct {
+            disk_bytes_read += append_ikv4_pages(pool, sess, cart, t_start, t_end, 0, 0, false)?;
+        } else {
+            pool.append_fp16_kv_from_engine(sess, 0, len, 0, 0, false)?;
+        }
         if let Some(cs_slot) = sess.cs_slot {
             pool.zero_cs_slots(&[cs_slot]);
         }
@@ -5301,9 +5517,7 @@ pub fn inspect_ikv(path: &str) -> Result<(), String> {
     let t0 = Instant::now();
     let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     let file_bytes = file.metadata().map_err(|e| format!("stat {path}: {e}"))?.len();
-    unsafe {
-        libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
-    }
+    inkling::platform::set_nocache(file.as_raw_fd());
     if file_bytes < IKV_ALIGN {
         return Err(format!("{path}: file too small ({file_bytes} B < {IKV_ALIGN} B header)"));
     }
@@ -5597,10 +5811,13 @@ pub fn run_kv_read(
     eng.reset();
     eng.reserve(reserve_len, false);
 
+    // (INK_GPU_PROF=1 on CUDA / ROCm: time per kernel of each phase)
+    eng.gpu.prof_mark("");
     // 1. Prefill ONLY the short system prompt
     let t_sys = Instant::now();
     prefill_chunks(eng, &sys_toks, 0, false);
     let sys_ms = t_sys.elapsed().as_secs_f64() * 1e3;
+    eng.gpu.prof_mark("read: system prompt prefill");
 
     // 2. Mount & stitch all `.ikv` cartridges directly into Engine KV cache
     let st = match stitch_mounted_ikvs(eng, &cartridges, sys_toks.len(), recompute_seam) {
@@ -5611,11 +5828,13 @@ pub fn run_kv_read(
         }
     };
 
+    eng.gpu.prof_mark("read: mount");
     // 3. Prefill ONLY the short question suffix via Session::resume
     let mut sess = Session::resume(eng, tk, st.end_pos);
     let t_q = Instant::now();
     let first = sess.prefill(&q_toks);
     let q_ms = t_q.elapsed().as_secs_f64() * 1e3;
+    eng.gpu.prof_mark("read: question prefill");
 
     let total_ttft_ms = open_ms + sys_ms + st.mount_decode_ms + st.seam_ms + q_ms;
     let total_disk_mib: f64 = cartridges.iter().map(|c| c.file_bytes as f64).sum::<f64>() / 1048576.0;
@@ -5637,6 +5856,7 @@ pub fn run_kv_read(
         });
     }
     renderer.end(&mut out);
+    eng.gpu.prof_mark("read: decode");
 
     // 5. Timing & speedup summary
     let gen_toks = sess.stats.gen_tokens;
