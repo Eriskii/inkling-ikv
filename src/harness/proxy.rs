@@ -1251,17 +1251,45 @@ fn proxy_prefill_tokens(
     if toks.is_empty() {
         return Ok(None);
     }
+    if let Some(sb) = sparse.as_ref() {
+        let end = *pos + toks.len();
+        if end + 4 >= sb.pool.cfg.max_ctx {
+            return Err(format!(
+                "prompt ({end} tok) exceeds Kv256k max_ctx={}",
+                sb.pool.cfg.max_ctx
+            ));
+        }
+        let dense_prefix_limit = eng.max_ctx - 64;
+        if !*sparse_calibrated && toks.len() > dense_prefix_limit {
+            let (prefix, tail) = toks.split_at(eng.chunk.min(dense_prefix_limit));
+            proxy_prefill_tokens(
+                eng,
+                sparse.as_deref_mut(),
+                spec_rt.as_deref_mut(),
+                pos,
+                sparse_calibrated,
+                prefix,
+                false,
+                temp,
+                top_p,
+            )?;
+            return proxy_prefill_tokens(
+                eng,
+                sparse,
+                spec_rt,
+                pos,
+                sparse_calibrated,
+                tail,
+                logits_end,
+                temp,
+                top_p,
+            );
+        }
+    }
     if let Some(sr) = spec_rt.as_deref_mut() {
         sr.sam.add_static_tokens(toks);
         let mut rng = now_unix_secs() ^ (*pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         if let Some(sb) = sparse.as_deref_mut() {
-            let end = *pos + toks.len();
-            if end + 4 >= sb.pool.cfg.max_ctx {
-                return Err(format!(
-                    "prompt ({end} tok) exceeds Kv256k max_ctx={}",
-                    sb.pool.cfg.max_ctx
-                ));
-            }
             if !*sparse_calibrated {
                 let bulk_len = if logits_end { toks.len() - 1 } else { toks.len() };
                 let init_len = bulk_len.max(1);
@@ -1340,13 +1368,6 @@ fn proxy_prefill_tokens(
         return Ok(f.map(ProxyPrefillFirst::Greedy));
     }
     if let Some(sb) = sparse.as_deref_mut() {
-        let end = *pos + toks.len();
-        if end + 4 >= sb.pool.cfg.max_ctx {
-            return Err(format!(
-                "prompt ({end} tok) exceeds Kv256k max_ctx={}",
-                sb.pool.cfg.max_ctx
-            ));
-        }
         if !*sparse_calibrated {
             // Fast batched prefill on transient `eng` scratch to calibrate `K_DC_MEAN` & load!
             let bulk_len = if logits_end { toks.len() - 1 } else { toks.len() };
